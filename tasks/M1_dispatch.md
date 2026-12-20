@@ -117,19 +117,13 @@
 - `rmpi_square/**`、`tests/**`、`scripts/m1_*.py`、`env/**`
 - `third_party/**`：仅限 clone，以及 3.1 规定的兼容补丁
 - `checkpoints/**`、`data/**`、`runs/M1/**`、`tasks/M1_delivery_r*.md`
-- 根目录 `.gitignore`：**只能在末尾追加下面 5 行**（该改动随本派发一并经用户审批）。
 
-```
-/third_party/
-/checkpoints/
-/data/
-/runs/
-__pycache__/
-```
+根目录 `.gitignore` 已由 Claude 按用户要求建好，忽略 `/Docs/PLAN.md`、`/Docs/TEAMFLOW/`、`/third_party/`、`/checkpoints/`、`/data/`、`/runs/`、`__pycache__/`。下载物、日志和第三方代码请放进这些目录。若还有大文件需要忽略，在 delivery 中提出，不要自己改 `.gitignore`。
 
 **受保护**，不得修改、移动或删除：
 
 - `Docs/**`，包括 WORKFLOW、PLAN 以及全部 idea 文档与代码
+- `.gitignore`
 - `tasks/M1_dispatch.md`
 - git 配置（不得改动作者信息）
 - `~/.cursor/`、`~/ALICE/` 等仓库外的目录（只读），以及除 `RMPI` 外的所有 conda 环境

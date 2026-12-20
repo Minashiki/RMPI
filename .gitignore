@@ -1,1 +1,7 @@
-/Docs
+/Docs/PLAN.md
+/Docs/TEAMFLOW/
+/third_party/
+/checkpoints/
+/data/
+/runs/
+__pycache__/
