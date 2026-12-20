@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -22,7 +23,7 @@ from sampler_adapter import functional_parameters  # noqa: E402
 from src.dexmg_env import RobosuiteGymWrapper  # noqa: E402
 
 OBS_PATH = REPO / "runs" / "M1" / "obs_rollout.npz"
-RESULT_PATH = REPO / "runs" / "M1" / "consistency.json"
+RESULT_PATH = Path(os.environ.get("M1_ADAPTER_RESULT", str(REPO / "runs" / "M2" / "regression" / "consistency.json")))
 CKPT = REPO / "checkpoints" / "fpo" / "trc7rbt0_step_110000"
 
 _SEED = {"value": None}

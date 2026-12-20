@@ -28,6 +28,7 @@ from src.flow_model import FlowMatchingPolicy  # noqa: E402
 
 LAST_LAYER_NAMES = ("mlp.6.weight", "mlp.6.bias")
 DEFAULT_CKPT = REPO_ROOT / "checkpoints" / "fpo" / "trc7rbt0_step_110000"
+DEFAULT_EMA_CKPT = REPO_ROOT / "checkpoints" / "fpo" / "trc7rbt0_step_110000_ema"
 
 
 def load_square_policy(
@@ -35,37 +36,49 @@ def load_square_policy(
     device: str = "cuda",
     load_ema: bool = True,
     n_action_steps: int | None = 16,
+    source: str | None = None,
 ) -> FlowMatchingPolicy:
     """Load the Square checkpoint with EMA weights and eval mode.
 
-    FPO ``eval_checkpoint.load_policy`` reads EMA from ``optimizer.pt`` through
-    ``torch.load`` without ``weights_only``. This wrapper loads safetensors via
-    FPO, then applies EMA with ``torch.load(..., weights_only=True)``.
+    ``source="ema_safetensors"`` reads the exported EMA file and never opens
+    pickle. ``source="pickle"`` keeps the M1 path: FPO safetensors plus
+    ``torch.load(..., weights_only=True)`` for ``optimizer.pt``. ``source=None``
+    uses the exported EMA file when it exists, otherwise the pickle path.
     """
     checkpoint_dir = Path(checkpoint_dir)
-    policy = fpo_load_policy(checkpoint_dir, device=device, load_ema=False)
-    if load_ema:
-        if policy.ema_model is None:
-            policy.config.ema_power = 1.0
-            from diffusers import EMAModel
+    if source is None:
+        source = "ema_safetensors" if (DEFAULT_EMA_CKPT / "model.safetensors").exists() else "pickle"
+    if source not in {"ema_safetensors", "pickle"}:
+        raise ValueError(f"unknown policy source {source}")
+    if source == "ema_safetensors":
+        ema_dir = checkpoint_dir if (checkpoint_dir / "model.safetensors").exists() else DEFAULT_EMA_CKPT
+        if not (ema_dir / "model.safetensors").exists():
+            raise FileNotFoundError(f"EMA safetensors export missing under {ema_dir}")
+        policy = fpo_load_policy(ema_dir, device=device, load_ema=False)
+    else:
+        policy = fpo_load_policy(checkpoint_dir, device=device, load_ema=False)
+        if load_ema:
+            if policy.ema_model is None:
+                policy.config.ema_power = 1.0
+                from diffusers import EMAModel
 
-            policy.ema_model = EMAModel(
-                policy.model.parameters(),
-                power=policy.config.ema_power,
-                model_cls=type(policy.model),
-                model_config=None,
-            )
-        optimizer_path = checkpoint_dir / "optimizer.pt"
-        if not optimizer_path.exists() and (checkpoint_dir / "policy").exists():
+                policy.ema_model = EMAModel(
+                    policy.model.parameters(),
+                    power=policy.config.ema_power,
+                    model_cls=type(policy.model),
+                    model_config=None,
+                )
             optimizer_path = checkpoint_dir / "optimizer.pt"
-        if not optimizer_path.exists():
-            raise FileNotFoundError(f"EMA requested but missing {optimizer_path}")
-        payload = torch.load(optimizer_path, map_location="cpu", weights_only=True)
-        if "ema_state_dict" not in payload:
-            raise RuntimeError("optimizer.pt has no ema_state_dict")
-        policy.ema_model.to(device)
-        policy.ema_model.load_state_dict(payload["ema_state_dict"])
-        policy.ema_model.copy_to(policy.model.parameters())
+            if not optimizer_path.exists() and (checkpoint_dir / "policy").exists():
+                optimizer_path = checkpoint_dir / "optimizer.pt"
+            if not optimizer_path.exists():
+                raise FileNotFoundError(f"EMA requested but missing {optimizer_path}")
+            payload = torch.load(optimizer_path, map_location="cpu", weights_only=True)
+            if "ema_state_dict" not in payload:
+                raise RuntimeError("optimizer.pt has no ema_state_dict")
+            policy.ema_model.to(device)
+            policy.ema_model.load_state_dict(payload["ema_state_dict"])
+            policy.ema_model.copy_to(policy.model.parameters())
     if n_action_steps is not None:
         if n_action_steps > policy.config.horizon:
             raise ValueError("n_action_steps cannot exceed horizon")
@@ -99,6 +112,8 @@ class FPOSquareAdapter:
         )
         self.action_dim = int(self.model.action_dim)
         self.zero_sampling = bool(zero_sampling)
+        self.policy.requires_grad_(False)
+        self.model.requires_grad_(False)
         self.theta0, self._call_model = functional_parameters(self.model, LAST_LAYER_NAMES)
         self.theta0 = self.theta0.to(device=self.device)
         self.action_view = ActionView(0, self.n_action_steps, tuple(range(self.action_dim)))
@@ -277,16 +292,47 @@ class FPOSquareAdapter:
             return self.policy.config.actor_scale * x_t
 
 
+def apply_theta(adapter: FPOSquareAdapter, theta: Tensor) -> None:
+    """Write a flat last-layer vector into the live module. Buffers stay frozen."""
+    names = dict(adapter.model.named_parameters())
+    offset = 0
+    with torch.no_grad():
+        for name in LAST_LAYER_NAMES:
+            param = names[name]
+            n = param.numel()
+            param.copy_(theta[offset : offset + n].reshape_as(param).to(dtype=param.dtype, device=param.device))
+            offset += n
+    if offset != int(theta.numel()):
+        raise ValueError("theta length does not match last-layer parameters")
+    adapter.theta0 = theta.detach().to(device=adapter.device, dtype=adapter.dtype).clone()
+
+
+def snapshot_with_theta(adapter: FPOSquareAdapter, theta: Tensor) -> dict[str, Tensor]:
+    state = adapter.snapshot_state_dict()
+    offset = 0
+    for name in LAST_LAYER_NAMES:
+        key = f"model.{name}"
+        if key not in state:
+            key = name
+        tensor = state[key]
+        n = tensor.numel()
+        state[key] = theta[offset : offset + n].reshape_as(tensor).detach().cpu().clone()
+        offset += n
+    return state
+
+
 def load_adapter(
     checkpoint_dir: str | Path = DEFAULT_CKPT,
     device: str = "cuda",
     n_action_steps: int = 16,
     zero_sampling: bool = True,
+    source: str | None = None,
 ) -> FPOSquareAdapter:
     policy = load_square_policy(
         checkpoint_dir,
         device=device,
         load_ema=True,
         n_action_steps=n_action_steps,
+        source=source,
     )
     return FPOSquareAdapter(policy, n_action_steps=n_action_steps, zero_sampling=zero_sampling)

@@ -131,3 +131,11 @@ EGL notes: this user is not in `render`/`video` and has no ACL on `/dev/dri/rend
 - `env/third_party.lock` — git / vendored commits
 - `env/checkpoints.sha256` — downloaded checkpoint hashes
 - `env/robosuite_textures.sha256` — restored robosuite texture PNG hashes
+
+## EMA 导出
+
+```bash
+REPO=$(pwd)
+~/anaconda3/envs/RMPI/bin/python -B scripts/m2_export_ema.py
+sha256sum -c env/ema_export.sha256
+```
