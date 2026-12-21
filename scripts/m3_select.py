@@ -300,8 +300,12 @@ def collect_phase2(root: Path, sigma: float, *, check: bool) -> tuple[dict, list
     for lr, run_dir in zip(LRS, run_dirs):
         if not any(_close(lr, e) for e in eliminated):
             live_dirs.append(run_dir)
-    if check and live_dirs:
-        _check_starts(live_dirs, problems)
+    if check:
+        phase1_rmpi = root / "phase1" / f"sigma_{tag}" / "rmpi"
+        if not phase1_rmpi.is_dir():
+            problems.append(f"{phase1_rmpi}: missing phase-1 rmpi run for start check")
+        elif live_dirs:
+            _check_starts([*live_dirs, phase1_rmpi], problems)
     if problems:
         return {}, problems
     if len(eliminated) == len(LRS):

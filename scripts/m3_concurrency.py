@@ -18,10 +18,19 @@ import yaml
 REPO = Path(__file__).resolve().parents[1]
 PYTHON = os.environ.get("PYTHON", str(Path.home() / "anaconda3/envs/RMPI/bin/python"))
 GPU = 1
-PROTOCOL = "r4"
+PROTOCOL = "r5"
 STOP_TIMEOUT_S = 30.0
 INTERRUPT_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 FIRST_TRAIN_EXCLUDE_REASON = "first train round excluded: extra critic warmup"
+WARMUP_CRITIC_OVERLAP_MIN = 0.90
+EVAL_SLOWDOWN_M2 = 1.588
+EVAL_SLOWDOWN_SOURCE = (
+    "tasks/M2_delivery_r2.md: 4-concurrent 200-scene eval mean 151.313 s / solo 95.287 s = 1.588"
+)
+M2_SOLO_EVAL_S = 95.287
+BUDGET_STEPS = 1_000_000
+EVAL_EVERY_STEPS = 50_000
+N_EVALS_1M = 1 + BUDGET_STEPS // EVAL_EVERY_STEPS
 
 
 class StageInterrupted(Exception):
@@ -59,23 +68,32 @@ def check_interrupt() -> None:
         raise StageInterrupted(InterruptState.signum)
 R1_TIMING = REPO / "runs" / "M3" / "timing" / "sfg" / "timing.json"
 STAGE_FREE_MIB = {
+    "solo_sfg": 11.5 * 1024,
     "solo_rmpi": 11.5 * 1024,
     "sfg_rmpi": 22.0 * 1024,
     "sfg_sfg": 22.0 * 1024,
 }
 QUICK_FREE_MIB = {
+    "solo_sfg": 4.0 * 1024,
     "solo_rmpi": 4.0 * 1024,
     "sfg_rmpi": 8.0 * 1024,
     "sfg_sfg": 8.0 * 1024,
 }
 STAGE_HOST_GB = {
+    "solo_sfg": 60.0,
     "solo_rmpi": 60.0,
     "sfg_rmpi": 110.0,
     "sfg_sfg": 110.0,
 }
 SOLO_RMPI_ROUNDS = 6
 PAIRED_TRAIN_ROUNDS = 2
+COMPANION_SFG_MAX_ROUNDS = 4
+MAIN_SFG_LR = 3.0e-6
+MAIN_SFG_SEED = 100
+DEFAULT_COMPANION_LR = 3.0e-5
+DEFAULT_COMPANION_SEED = 100
 STAGE2_RMPI_MAX_ROUNDS = {"formal": 80, "quick": 40}
+MAIN_TAG = "main_3e-6"
 METRICS_POLL_S = 1.0
 PSS_POLL_S = 15.0
 GPU_POLL_S = 5.0
@@ -129,6 +147,37 @@ def _parse_mib(text: str) -> float | None:
     if not value or value.upper() in {"N/A", "[N/A]"}:
         return None
     return float(value)
+
+
+def gpus_memory_now() -> list[dict]:
+    try:
+        raw = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=index,memory.total,memory.free,memory.used",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+        )
+    except (subprocess.CalledProcessError, FileNotFoundError, OSError):
+        return []
+    rows = []
+    for line in raw.splitlines():
+        parts = [x.strip() for x in line.split(",")]
+        if len(parts) < 4:
+            continue
+        try:
+            rows.append(
+                {
+                    "index": int(parts[0]),
+                    "memory_total_mib": float(parts[1]),
+                    "memory_free_mib": float(parts[2]),
+                    "memory_used_mib": float(parts[3]),
+                }
+            )
+        except ValueError:
+            continue
+    return rows
 
 
 def gpu_snapshot() -> dict:
@@ -261,6 +310,32 @@ def tree_pss_kb(root: int) -> int:
     return int(sum(pid_pss_kb(pid) for pid in process_tree(root)))
 
 
+def pid_running(pid: int) -> bool:
+    try:
+        stat = Path(f"/proc/{int(pid)}/stat").read_text()
+    except (FileNotFoundError, ProcessLookupError, PermissionError, OSError):
+        return False
+    rparen = stat.rfind(")")
+    if rparen < 0:
+        return Path(f"/proc/{int(pid)}").exists()
+    rest = stat[rparen + 2 :].split()
+    if not rest:
+        return False
+    return rest[0] not in {"Z", "X"}
+
+
+def reap_direct_children(pids: list[int]) -> None:
+    """Reap exited direct children so a zombie is not mistaken for a live process."""
+    me = os.getpid()
+    for pid in list(pids):
+        if parent_pid(int(pid)) != me:
+            continue
+        try:
+            os.waitpid(int(pid), os.WNOHANG)
+        except (ChildProcessError, ProcessLookupError, OSError):
+            pass
+
+
 def stop_process_tree(root: int, timeout_s: float = STOP_TIMEOUT_S) -> None:
     """Stop only this script's process tree. Other users' processes are left alone."""
     pids = process_tree(root)
@@ -279,17 +354,20 @@ def stop_process_tree(root: int, timeout_s: float = STOP_TIMEOUT_S) -> None:
                 if child not in seen:
                     seen.add(child)
                     pids.append(child)
+        reap_direct_children(pids)
 
     _signal(signal.SIGTERM)
     deadline = time.time() + timeout_s
     while time.time() < deadline:
         _refresh()
-        alive = [pid for pid in pids if Path(f"/proc/{pid}").exists()]
+        alive = [pid for pid in pids if pid_running(pid)]
         if not alive:
+            reap_direct_children(pids)
             return
         time.sleep(0.2)
     _refresh()
     _signal(signal.SIGKILL)
+    reap_direct_children(pids)
 
 
 class Sampler:
@@ -459,7 +537,22 @@ def write_yaml(path: Path, payload: dict) -> None:
     path.write_text(yaml.safe_dump(payload, sort_keys=False))
 
 
-def formal_configs(out_dir: Path) -> dict[str, Path]:
+def lr_tag(lr: float) -> str:
+    return f"{float(lr):.0e}".replace("e-0", "e-").replace("e+0", "e+")
+
+
+def companion_tag(lr: float, seed: int) -> str:
+    return f"companion_{lr_tag(lr)}_s{int(seed)}"
+
+
+def _close_lr(a, b) -> bool:
+    try:
+        return abs(float(a) - float(b)) <= 1e-12
+    except (TypeError, ValueError):
+        return False
+
+
+def formal_configs(out_dir: Path, companion_lr: float = DEFAULT_COMPANION_LR) -> dict[str, Path]:
     base = yaml.safe_load((REPO / "configs" / "m3_square.yaml").read_text())
     paths = {}
     rmpi = dict(base)
@@ -471,15 +564,16 @@ def formal_configs(out_dir: Path) -> dict[str, Path]:
     sfg6["sfg_actor_lr"] = 3.0e-6
     paths["sfg_3e-6"] = out_dir / "configs" / "sfg_3e-6.yaml"
     write_yaml(paths["sfg_3e-6"], sfg6)
-    sfg5 = dict(base)
-    sfg5.pop("max_train_rounds", None)
-    sfg5["sfg_actor_lr"] = 3.0e-5
-    paths["sfg_3e-5"] = out_dir / "configs" / "sfg_3e-5.yaml"
-    write_yaml(paths["sfg_3e-5"], sfg5)
+    companion = dict(base)
+    companion.pop("max_train_rounds", None)
+    companion["sfg_actor_lr"] = float(companion_lr)
+    tag = f"companion_{lr_tag(companion_lr)}"
+    paths["companion"] = out_dir / "configs" / f"{tag}.yaml"
+    write_yaml(paths["companion"], companion)
     return paths
 
 
-def quick_configs(out_dir: Path) -> dict[str, Path]:
+def quick_configs(out_dir: Path, companion_lr: float = DEFAULT_COMPANION_LR) -> dict[str, Path]:
     base = yaml.safe_load((REPO / "configs" / "m3_smoke.yaml").read_text())
     base["num_envs"] = 4
     base["n_episodes"] = 4
@@ -500,10 +594,11 @@ def quick_configs(out_dir: Path) -> dict[str, Path]:
     sfg6["sfg_actor_lr"] = 3.0e-6
     paths["sfg_3e-6"] = out_dir / "configs" / "sfg_3e-6.yaml"
     write_yaml(paths["sfg_3e-6"], sfg6)
-    sfg5 = dict(base)
-    sfg5["sfg_actor_lr"] = 3.0e-5
-    paths["sfg_3e-5"] = out_dir / "configs" / "sfg_3e-5.yaml"
-    write_yaml(paths["sfg_3e-5"], sfg5)
+    companion = dict(base)
+    companion["sfg_actor_lr"] = float(companion_lr)
+    tag = f"companion_{lr_tag(companion_lr)}"
+    paths["companion"] = out_dir / "configs" / f"{tag}.yaml"
+    write_yaml(paths["companion"], companion)
     return paths
 
 
@@ -578,7 +673,49 @@ def fully_covered(start: float, end: float, intervals: list[tuple[float, float]]
     return pos >= end - 1e-9
 
 
-def reconstruct_intervals(events: list[dict], job_start: float) -> dict:
+def overlap_ratio(start: float, end: float, intervals: list[tuple[float, float]]) -> float:
+    duration = float(end) - float(start)
+    if duration <= 0:
+        return 0.0
+    covered = 0.0
+    for left, right in merge_intervals(intervals):
+        lo = max(float(start), left)
+        hi = min(float(end), right)
+        if hi > lo:
+            covered += hi - lo
+    return float(covered / duration)
+
+
+def still_in_train_round(events: list[dict], method: str | None, max_rounds) -> bool:
+    if not events:
+        return False
+    n_train = sum(1 for event in events if (event.get("row") or {}).get("phase") == "train")
+    if max_rounds is not None:
+        try:
+            if n_train >= int(max_rounds):
+                return False
+        except (TypeError, ValueError):
+            pass
+    row = events[-1].get("row") or {}
+    phase = row.get("phase")
+    if phase == "train":
+        return True
+    if phase == "sfg_warmup_critic":
+        return True
+    if phase == "warmup" and method == "rmpi":
+        return True
+    return False
+
+
+def reconstruct_intervals(
+    events: list[dict],
+    job_start: float,
+    *,
+    stop_t: float | None = None,
+    stopped_by_script: bool = False,
+    method: str | None = None,
+    max_rounds=None,
+) -> dict:
     train = []
     busy = []
     warmup_critic = None
@@ -603,7 +740,27 @@ def reconstruct_intervals(events: list[dict], job_start: float) -> dict:
             train.append(item)
             busy.append(item)
         prev_t = now
-    return {"train": train, "busy": busy, "warmup_critic": warmup_critic}
+    incomplete = None
+    if (
+        stopped_by_script
+        and stop_t is not None
+        and events
+        and still_in_train_round(events, method, max_rounds)
+        and float(stop_t) > float(events[-1]["t"])
+    ):
+        incomplete = {
+            "kind": "incomplete_train",
+            "start_t": float(events[-1]["t"]),
+            "end_t": float(stop_t),
+            "incomplete": True,
+        }
+        busy.append(incomplete)
+    return {
+        "train": train,
+        "busy": busy,
+        "warmup_critic": warmup_critic,
+        "incomplete_train": incomplete,
+    }
 
 
 def per_step(total, steps) -> float | None:
@@ -641,16 +798,27 @@ def load_r1_baseline() -> dict:
 
 
 def expected_jobs(stage_name: str) -> int:
-    return 1 if stage_name == "solo_rmpi" else 2
+    return 1 if stage_name in {"solo_sfg", "solo_rmpi"} else 2
 
 
-def stage_done(stage_dir: Path, stage_name: str) -> bool:
+def stage_done(
+    stage_dir: Path,
+    stage_name: str,
+    *,
+    companion_lr: float | None = None,
+    companion_seed: int | None = None,
+) -> bool:
     status = stage_dir / "status.json"
     if not status.is_file():
         return False
     payload = json.loads(status.read_text())
     if payload.get("protocol") != PROTOCOL or payload.get("status") != "ok":
         return False
+    if stage_name == "sfg_sfg":
+        if companion_lr is not None and not _close_lr(payload.get("companion_lr"), companion_lr):
+            return False
+        if companion_seed is not None and int(payload.get("companion_seed", -1)) != int(companion_seed):
+            return False
     jobs = payload.get("jobs") or []
     if len(jobs) != expected_jobs(stage_name):
         return False
@@ -671,6 +839,8 @@ def stage_done(stage_dir: Path, stage_name: str) -> bool:
         if stage_name == "solo_rmpi" and n_train < SOLO_RMPI_ROUNDS:
             return False
         if job.get("method") == "sfg" and n_train < PAIRED_TRAIN_ROUNDS:
+            if stage_name == "sfg_sfg" and str(job.get("tag") or "").startswith("companion_"):
+                continue
             return False
     return True
 
@@ -691,18 +861,84 @@ def launch_job(cmd: list[str], log_path: Path, env: dict) -> subprocess.Popen:
 
 
 def finish_job(proc: subprocess.Popen) -> int:
-    code = proc.wait()
+    try:
+        code = proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        reap_direct_children([proc.pid])
+        code = proc.poll()
+        if code is None:
+            try:
+                code = proc.wait(timeout=5)
+            except (subprocess.TimeoutExpired, ChildProcessError):
+                code = 1
+    except ChildProcessError:
+        reap_direct_children([proc.pid])
+        code = proc.returncode if proc.returncode is not None else 0
     handle = getattr(proc, "_log_handle", None)
     if handle is not None:
         handle.close()
-    return int(code)
+        proc._log_handle = None  # type: ignore[attr-defined]
+    return int(code if code is not None else 1)
+
+
+def proc_exit_code(proc: subprocess.Popen) -> int | None:
+    code = proc.poll()
+    if code is not None:
+        return int(code)
+    if pid_running(proc.pid):
+        return None
+    try:
+        code = proc.wait(timeout=1)
+    except (subprocess.TimeoutExpired, ChildProcessError):
+        reap_direct_children([proc.pid])
+        code = proc.poll()
+    return None if code is None else int(code)
+
+
+def record_companion_exit(proc: subprocess.Popen, job: dict) -> bool:
+    """Record the first observed companion exit time. Later calls keep that time."""
+    if job.get("companion_exit_t") is not None:
+        return True
+    code = proc_exit_code(proc)
+    if code is None:
+        return False
+    now = time.time()
+    job["companion_exit_t"] = now
+    job["end_t"] = now
+    job["exit_code"] = int(code)
+    job["stopped_by_script"] = False
+    job["companion_exited_early"] = True
+    close_job_log(proc)
+    return True
 
 
 def wait_for_job(proc: subprocess.Popen) -> int:
     while True:
-        code = proc.poll()
+        code = proc_exit_code(proc)
         if code is not None:
             close_job_log(proc)
+            return int(code)
+        check_interrupt()
+        time.sleep(0.2)
+
+
+def wait_for_main_watching_companions(
+    wait_proc: subprocess.Popen,
+    wait_job: dict,
+    companions: list[tuple[subprocess.Popen, dict]],
+) -> int:
+    """Wait for the main job and stamp companion exits as soon as they are seen."""
+    while True:
+        for proc, job in companions:
+            record_companion_exit(proc, job)
+        code = proc_exit_code(wait_proc)
+        if code is not None:
+            wait_job["end_t"] = time.time()
+            wait_job["exit_code"] = int(code)
+            wait_job["stopped_by_script"] = False
+            close_job_log(wait_proc)
+            for proc, job in companions:
+                record_companion_exit(proc, job)
             return int(code)
         check_interrupt()
         time.sleep(0.2)
@@ -732,7 +968,12 @@ def run_stage(stage: dict, out_dir: Path, env: dict, seed: int, quick: bool) -> 
     stage_dir = out_dir / stage["name"]
     stage_dir.mkdir(parents=True, exist_ok=True)
     status_path = stage_dir / "status.json"
-    if stage_done(stage_dir, stage["name"]):
+    if stage_done(
+        stage_dir,
+        stage["name"],
+        companion_lr=stage.get("companion_lr"),
+        companion_seed=stage.get("companion_seed"),
+    ):
         payload = json.loads(status_path.read_text())
         payload["skipped_completed"] = True
         return payload
@@ -776,7 +1017,8 @@ def run_stage(stage: dict, out_dir: Path, env: dict, seed: int, quick: bool) -> 
         job_out = stage_dir / spec["tag"]
         log_path = stage_dir / f"{spec['tag']}.log"
         times_path = stage_dir / f"{spec['tag']}_metrics_times.jsonl"
-        cmd = train_cmd(spec["config"], spec["method"], job_out, seed, spec["max_rounds"])
+        job_seed = int(spec.get("seed", seed))
+        cmd = train_cmd(spec["config"], spec["method"], job_out, job_seed, spec["max_rounds"])
         proc = launch_job(cmd, log_path, env)
         launched = time.time()
         procs.append(proc)
@@ -785,6 +1027,8 @@ def run_stage(stage: dict, out_dir: Path, env: dict, seed: int, quick: bool) -> 
             "tag": spec["tag"],
             "method": spec["method"],
             "lr": spec.get("lr"),
+            "seed": job_seed,
+            "role": spec.get("role"),
             "pid": proc.pid,
             "out": str(job_out),
             "log": str(log_path),
@@ -820,18 +1064,16 @@ def run_stage(stage: dict, out_dir: Path, env: dict, seed: int, quick: bool) -> 
                 codes.append(code)
         else:
             wait_proc = procs[jobs.index(wait_job)]
-            wait_code = wait_for_job(wait_proc)
-            wait_job["end_t"] = time.time()
-            wait_job["exit_code"] = wait_code
-            wait_job["stopped_by_script"] = False
-            for proc, job in zip(procs, jobs):
-                if job is wait_job:
+            companions = [(proc, job) for proc, job in zip(procs, jobs) if job is not wait_job]
+            wait_for_main_watching_companions(wait_proc, wait_job, companions)
+            for proc, job in companions:
+                if record_companion_exit(proc, job):
+                    if job.get("exit_code") is None:
+                        job["exit_code"] = finish_job(proc)
                     continue
-                if proc.poll() is None:
-                    stop_process_tree(proc.pid)
-                    job["stopped_by_script"] = True
-                else:
-                    job["stopped_by_script"] = False
+                job["stop_t"] = time.time()
+                stop_process_tree(proc.pid)
+                job["stopped_by_script"] = True
                 code = finish_job(proc)
                 job["end_t"] = time.time()
                 job["exit_code"] = code
@@ -841,6 +1083,7 @@ def run_stage(stage: dict, out_dir: Path, env: dict, seed: int, quick: bool) -> 
         interrupted = True
         for proc, job in zip(procs, jobs):
             if proc.poll() is None:
+                job["stop_t"] = time.time()
                 stop_process_tree(proc.pid)
                 job["stopped_by_script"] = True
             else:
@@ -884,6 +1127,11 @@ def run_stage(stage: dict, out_dir: Path, env: dict, seed: int, quick: bool) -> 
         "pss_peak_kb": pss.peaks,
         "mode": mode,
     }
+    if stage["name"] == "sfg_sfg":
+        payload["companion_lr"] = stage.get("companion_lr")
+        payload["companion_seed"] = stage.get("companion_seed")
+        payload["main_lr"] = MAIN_SFG_LR
+        payload["main_seed"] = MAIN_SFG_SEED
     status_path.write_text(json.dumps(payload, indent=2))
     return payload
 
@@ -935,7 +1183,174 @@ def ratio(num, den) -> float | None:
 
 def job_timing(stage_dir: Path, job: dict) -> dict:
     events = load_timing_events(Path(job.get("metrics_times") or (stage_dir / f"{job['tag']}_metrics_times.jsonl")))
-    return reconstruct_intervals(events, float(job.get("start_t") or 0.0))
+    stop_t = job.get("stop_t")
+    if stop_t is None and job.get("stopped_by_script"):
+        stop_t = job.get("end_t")
+    return reconstruct_intervals(
+        events,
+        float(job.get("start_t") or 0.0),
+        stop_t=None if stop_t is None else float(stop_t),
+        stopped_by_script=bool(job.get("stopped_by_script")),
+        method=job.get("method"),
+        max_rounds=job.get("max_rounds"),
+    )
+
+
+def collect_times(row: dict) -> dict:
+    return {
+        "sim_s": None if row.get("sim_s") is None else float(row.get("sim_s") or 0.0),
+        "infer_s": None if row.get("infer_s") is None else float(row.get("infer_s") or 0.0),
+        "cache_s": None if row.get("cache_s") is None else float(row.get("cache_s") or 0.0),
+    }
+
+
+def mean_collect(rows: list[dict]) -> dict:
+    out = {}
+    for key in ("sim_s", "infer_s", "cache_s"):
+        vals = [float(row[key]) for row in rows if row.get(key) is not None]
+        out[key] = mean_or_none(vals)
+    collect_vals = []
+    for row in rows:
+        if row.get("sim_s") is None and row.get("infer_s") is None and row.get("cache_s") is None:
+            continue
+        collect_vals.append(float(row.get("sim_s") or 0.0) + float(row.get("infer_s") or 0.0) + float(row.get("cache_s") or 0.0))
+    out["collect_s"] = mean_or_none(collect_vals)
+    return out
+
+
+def companion_exit_report(job: dict) -> dict | None:
+    if job.get("stopped_by_script"):
+        return None
+    code = job.get("exit_code")
+    if code is None or int(code) == 0:
+        return None
+    reason = f"exit_code={code}"
+    failure_path = Path(job.get("out") or "") / "failure.json"
+    if failure_path.is_file():
+        try:
+            payload = json.loads(failure_path.read_text())
+            if isinstance(payload, dict) and payload.get("reason"):
+                reason = str(payload.get("reason"))
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            reason = "unreadable failure.json"
+    return {
+        "reason": reason,
+        "exit_code": int(code),
+        "exit_t": job.get("companion_exit_t", job.get("end_t")),
+        "log": job.get("log"),
+    }
+
+
+def _metrics_rows(job: dict) -> list[dict]:
+    return read_jsonl(Path(job.get("out") or "") / "metrics.jsonl")
+
+
+def estimate_1m_seconds(
+    *,
+    method: str,
+    solo_job: dict | None,
+    collect_slowdown: float | None,
+    critic_slowdown: float | None,
+    actor_slowdown: float | None,
+    warmup_critic_slowdown: float | None,
+    round_slowdown: float | None,
+) -> dict:
+    formula = (
+        "T_1M = T_warmup_collect_solo * s_collect"
+        " + T_warmup_critic_solo * s_warmup_critic"
+        " + N_train * (T_collect_round_solo * s_collect"
+        " + T_critic_or_train_solo * s_critic"
+        " + T_actor_or_update_solo * s_actor"
+        " + T_other_round_solo)"
+        f" + {N_EVALS_1M} * {M2_SOLO_EVAL_S} * {EVAL_SLOWDOWN_M2}"
+    )
+    payload = {
+        "formula": formula,
+        "eval_slowdown": EVAL_SLOWDOWN_M2,
+        "eval_slowdown_source": EVAL_SLOWDOWN_SOURCE,
+        "n_evals": N_EVALS_1M,
+        "solo_eval_s": M2_SOLO_EVAL_S,
+        "seconds": None,
+    }
+    if solo_job is None:
+        payload["note"] = "solo baseline missing"
+        return payload
+    rows = _metrics_rows(solo_job)
+    if not rows:
+        payload["note"] = "solo metrics missing"
+        return payload
+    warmup_rows = [row for row in rows if row.get("phase") == "warmup"]
+    train_rows = [row for row in rows if row.get("phase") == "train"]
+    warm_critic = next((row for row in rows if row.get("phase") == "sfg_warmup_critic"), None)
+    if method == "rmpi" and train_rows:
+        train_rows = train_rows[1:]
+    if not train_rows:
+        payload["note"] = "solo train rounds missing"
+        return payload
+    warmup_collect = 0.0
+    for row in warmup_rows:
+        warmup_collect += float(row.get("sim_s") or 0.0) + float(row.get("infer_s") or 0.0) + float(row.get("cache_s") or 0.0)
+    warmup_steps = float(warmup_rows[-1].get("env_steps") or 0.0) if warmup_rows else 0.0
+    round_steps = []
+    prev_steps = warmup_steps
+    for row in [r for r in rows if r.get("phase") == "train"]:
+        now_steps = float(row.get("env_steps") or 0.0)
+        if now_steps > prev_steps:
+            round_steps.append(now_steps - prev_steps)
+        prev_steps = now_steps
+    if method == "rmpi" and len(round_steps) > 1:
+        round_steps = round_steps[1:]
+    mean_round_steps = mean_or_none(round_steps) or 0.0
+    remain = max(BUDGET_STEPS - warmup_steps, 0.0)
+    n_train = int(remain / mean_round_steps) + (1 if mean_round_steps and remain % mean_round_steps else 0) if mean_round_steps else 0
+    collect_round = mean_or_none(
+        [
+            float(row.get("sim_s") or 0.0) + float(row.get("infer_s") or 0.0) + float(row.get("cache_s") or 0.0)
+            for row in train_rows
+        ]
+    ) or 0.0
+    if method == "sfg":
+        critic_round = mean_or_none([float(row.get("critic_s") or 0.0) for row in train_rows]) or 0.0
+        actor_round = mean_or_none([float(row.get("actor_s") or 0.0) for row in train_rows]) or 0.0
+        other_round = mean_or_none([float(row.get("proj_s") or 0.0) for row in train_rows]) or 0.0
+        warm_critic_s = float((warm_critic or {}).get("critic_s") or (warm_critic or {}).get("train_s") or 0.0)
+    else:
+        critic_round = mean_or_none([float(row.get("train_s") or 0.0) for row in train_rows]) or 0.0
+        actor_round = mean_or_none(
+            [float(row.get("direction_s") or 0.0) + float(row.get("update_s") or 0.0) for row in train_rows]
+        ) or 0.0
+        other_round = 0.0
+        warm_critic_s = 0.0
+    s_collect = 1.0 if collect_slowdown is None else float(collect_slowdown)
+    s_critic = 1.0 if critic_slowdown is None else float(critic_slowdown)
+    s_actor = 1.0 if actor_slowdown is None else float(actor_slowdown)
+    s_warm = 1.0 if warmup_critic_slowdown is None else float(warmup_critic_slowdown)
+    seconds = (
+        warmup_collect * s_collect
+        + warm_critic_s * s_warm
+        + n_train * (collect_round * s_collect + critic_round * s_critic + actor_round * s_actor + other_round)
+        + N_EVALS_1M * M2_SOLO_EVAL_S * EVAL_SLOWDOWN_M2
+    )
+    payload.update(
+        {
+            "seconds": seconds,
+            "n_train": n_train,
+            "warmup_steps": warmup_steps,
+            "mean_round_steps": mean_round_steps,
+            "warmup_collect_s": warmup_collect,
+            "warmup_critic_s": warm_critic_s,
+            "collect_round_s": collect_round,
+            "critic_round_s": critic_round,
+            "actor_round_s": actor_round,
+            "other_round_s": other_round,
+            "s_collect": s_collect,
+            "s_critic": s_critic,
+            "s_actor": s_actor,
+            "s_warmup_critic": s_warm,
+            "round_slowdown": round_slowdown,
+        }
+    )
+    return payload
 
 
 def select_overlap_rounds(
@@ -956,6 +1371,12 @@ def select_overlap_rounds(
             "end_t": item["end_t"],
             "wall_s": item["wall_s"],
             "metrics_s": round_seconds(item["row"]),
+            **collect_times(item["row"]),
+            "critic_s": item["row"].get("critic_s"),
+            "actor_s": item["row"].get("actor_s"),
+            "train_s": item["row"].get("train_s"),
+            "q_steps": item["row"].get("q_steps"),
+            "actor_steps": item["row"].get("actor_steps"),
         }
         if exclude_first_train and index == 0:
             record["reason"] = FIRST_TRAIN_EXCLUDE_REASON
@@ -969,16 +1390,59 @@ def select_overlap_rounds(
     return used, excluded
 
 
+def _used_source_rows(timing: dict, used: list[dict]) -> list[dict]:
+    rows = []
+    for rec in used:
+        src = next((entry for entry in timing.get("train") or [] if entry.get("round") == rec.get("round")), None)
+        if src is not None:
+            rows.append(src["row"])
+    return rows
+
+
+def _solo_sfg_baseline(out_dir: Path, stages: list[dict]) -> dict:
+    solo = next((s for s in stages if s["name"] == "solo_sfg"), None)
+    payload = {"job": None, "round_mean_s": None, "collect": {}, "critic_per_step_s": None, "actor_per_step_s": None, "warmup_critic_per_step_s": None}
+    if not solo or solo.get("status") != "ok" or not solo.get("jobs"):
+        return payload
+    job = solo["jobs"][0]
+    timing = job_timing(out_dir / "solo_sfg", job)
+    used, _excluded = select_overlap_rounds(timing, None)
+    rows = _used_source_rows(timing, used)
+    warm = timing.get("warmup_critic")
+    payload.update(
+        {
+            "job": job,
+            "round_mean_s": mean_or_none([item["wall_s"] for item in used]),
+            "collect": mean_collect(used),
+            "critic_per_step_s": mean_or_none(
+                [per_step(row.get("critic_s"), row.get("q_steps")) for row in rows if per_step(row.get("critic_s"), row.get("q_steps")) is not None]
+            ),
+            "actor_per_step_s": mean_or_none(
+                [per_step(row.get("actor_s"), row.get("actor_steps")) for row in rows if per_step(row.get("actor_s"), row.get("actor_steps")) is not None]
+            ),
+            "warmup_critic_per_step_s": None
+            if warm is None
+            else per_step(warm["row"].get("critic_s"), warm["row"].get("q_steps")),
+        }
+    )
+    return payload
+
+
 def build_report(out_dir: Path, stages: list[dict], quick: bool) -> dict:
     r1 = load_r1_baseline()
     solo = next((s for s in stages if s["name"] == "solo_rmpi"), None)
     solo_used = []
+    solo_rmpi_job = None
     if solo and solo.get("status") == "ok" and solo.get("jobs"):
-        solo_job = solo["jobs"][0]
-        timing = job_timing(out_dir / "solo_rmpi", solo_job)
+        solo_rmpi_job = solo["jobs"][0]
+        timing = job_timing(out_dir / "solo_rmpi", solo_rmpi_job)
         solo_used, _solo_excluded = select_overlap_rounds(timing, None, exclude_first_train=True)
     solo_mean = mean_or_none([item["wall_s"] for item in solo_used])
+    solo_rmpi_collect = mean_collect(solo_used)
+    solo_sfg = _solo_sfg_baseline(out_dir, stages)
+    gpu_now = gpus_memory_now()
     report_stages = []
+    estimates = {}
     for stage in stages:
         stage_dir = out_dir / stage["name"]
         sample_rows = read_jsonl(stage_dir / "samples.jsonl")
@@ -993,6 +1457,8 @@ def build_report(out_dir: Path, stages: list[dict], quick: bool) -> dict:
             "host_mem_peak_mib": peaks["host_mem_peak_mib"],
             "host_avail_gb_at_start": stage.get("host_avail_gb_at_start"),
             "required_host_gb": stage.get("required_host_gb") or STAGE_HOST_GB.get(stage["name"]),
+            "companion_lr": stage.get("companion_lr"),
+            "companion_seed": stage.get("companion_seed"),
             "jobs": [],
         }
         timings = {}
@@ -1001,6 +1467,7 @@ def build_report(out_dir: Path, stages: list[dict], quick: bool) -> dict:
         for job in stage.get("jobs") or []:
             others = [other for other in stage.get("jobs") or [] if other["tag"] != job["tag"]]
             other_timing = timings[others[0]["tag"]] if others else None
+            is_companion = str(job.get("role") or "") == "companion" or str(job.get("tag") or "").startswith("companion_")
             used, excluded = select_overlap_rounds(
                 timings[job["tag"]],
                 other_timing,
@@ -1008,15 +1475,16 @@ def build_report(out_dir: Path, stages: list[dict], quick: bool) -> dict:
             )
             used_walls = [row["wall_s"] for row in used]
             mean_s = mean_or_none(used_walls)
-            slowdown = None
-            if job["method"] == "rmpi" and solo_mean and mean_s:
-                slowdown = mean_s / solo_mean
+            collect = mean_collect(used)
             job_item = {
                 "tag": job["tag"],
                 "method": job["method"],
                 "lr": job.get("lr"),
+                "seed": job.get("seed"),
+                "role": job.get("role"),
                 "exit_code": job.get("exit_code"),
                 "stopped_by_script": bool(job.get("stopped_by_script")),
+                "stop_t": job.get("stop_t"),
                 "wall_s": None
                 if job.get("end_t") is None
                 else float(job["end_t"]) - float(job["start_t"]),
@@ -1026,53 +1494,101 @@ def build_report(out_dir: Path, stages: list[dict], quick: bool) -> dict:
                 else float(pss_peaks[job["tag"]]) / 1024.0 / 1024.0,
                 "used_rounds": used,
                 "excluded_rounds": excluded,
+                "incomplete_train": timings[job["tag"]].get("incomplete_train"),
                 "train_round_mean_s": mean_s,
-                "slowdown_vs_solo_rmpi": slowdown,
+                "collect_mean": collect,
             }
+            if is_companion:
+                companion_rows = [sfg_round_report(entry["row"]) for entry in timings[job["tag"]].get("train") or []]
+                job_item["sfg_rounds"] = [
+                    {
+                        "round": row["round"],
+                        "q_loss": row["q_loss"],
+                        "abs_q_mean": row["abs_q_mean"],
+                        "commit_d_mean": row["commit_d_mean"],
+                        "commit_paths": row["commit_paths"],
+                    }
+                    for row in companion_rows
+                ]
+                exit_info = companion_exit_report(job)
+                if exit_info is not None:
+                    job_item["companion_exit"] = exit_info
+                item["jobs"].append(job_item)
+                continue
+            if job["method"] == "rmpi":
+                job_item["slowdown_vs_solo_rmpi"] = ratio(mean_s, solo_mean)
+                job_item["collect_slowdown_vs_solo_rmpi"] = {
+                    key: ratio(collect.get(key), solo_rmpi_collect.get(key)) for key in ("sim_s", "infer_s", "cache_s", "collect_s")
+                }
             if job["method"] == "sfg":
-                used_rows = []
-                for rec in used:
-                    src = next(
-                        (
-                            entry
-                            for entry in timings[job["tag"]]["train"]
-                            if entry.get("round") == rec.get("round")
-                        ),
-                        None,
-                    )
-                    if src is not None:
-                        used_rows.append(sfg_round_report(src["row"]))
+                used_rows = [sfg_round_report(row) for row in _used_source_rows(timings[job["tag"]], used)]
                 job_item["sfg_rounds"] = used_rows
                 warm = timings[job["tag"]].get("warmup_critic")
+                warm_ratio = None
                 warm_overlap = False
-                if warm is not None and other_timing is not None:
+                busy = []
+                if other_timing is not None:
                     busy = [(entry["start_t"], entry["end_t"]) for entry in other_timing.get("busy") or []]
-                    warm_overlap = fully_covered(warm["start_t"], warm["end_t"], busy)
+                if warm is not None and other_timing is not None:
+                    warm_ratio = overlap_ratio(warm["start_t"], warm["end_t"], busy)
+                    warm_overlap = warm_ratio + 1e-12 >= WARMUP_CRITIC_OVERLAP_MIN
                 elif warm is not None and other_timing is None:
+                    warm_ratio = 1.0
                     warm_overlap = True
-                warm_per = None
-                if warm is not None:
-                    warm_per = per_step(warm["row"].get("critic_s"), warm["row"].get("q_steps"))
+                warm_per = None if warm is None else per_step(warm["row"].get("critic_s"), warm["row"].get("q_steps"))
                 critic_vals = [row["critic_per_step_s"] for row in used_rows if row.get("critic_per_step_s") is not None]
                 actor_vals = [row["actor_per_step_s"] for row in used_rows if row.get("actor_per_step_s") is not None]
+                critic_mean = mean_or_none(critic_vals)
+                actor_mean = mean_or_none(actor_vals)
                 job_item["sfg_warmup_critic_overlap"] = warm_overlap
+                job_item["sfg_warmup_critic_overlap_ratio"] = warm_ratio
                 job_item["sfg_warmup_critic_per_step_s"] = warm_per if warm_overlap else None
-                job_item["sfg_train_critic_per_step_s"] = mean_or_none(critic_vals)
-                job_item["sfg_train_actor_per_step_s"] = mean_or_none(actor_vals)
-                job_item["slowdown_vs_r1"] = {
+                job_item["sfg_train_critic_per_step_s"] = critic_mean
+                job_item["sfg_train_actor_per_step_s"] = actor_mean
+                job_item["slowdown_vs_solo_sfg"] = {
+                    "round_wall": ratio(mean_s, solo_sfg.get("round_mean_s")),
+                    "warmup_critic_per_step": ratio(
+                        job_item["sfg_warmup_critic_per_step_s"], solo_sfg.get("warmup_critic_per_step_s")
+                    ),
+                    "train_critic_per_step": ratio(critic_mean, solo_sfg.get("critic_per_step_s")),
+                    "train_actor_per_step": ratio(actor_mean, solo_sfg.get("actor_per_step_s")),
+                    "sim_s": ratio(collect.get("sim_s"), (solo_sfg.get("collect") or {}).get("sim_s")),
+                    "infer_s": ratio(collect.get("infer_s"), (solo_sfg.get("collect") or {}).get("infer_s")),
+                    "cache_s": ratio(collect.get("cache_s"), (solo_sfg.get("collect") or {}).get("cache_s")),
+                    "collect_s": ratio(collect.get("collect_s"), (solo_sfg.get("collect") or {}).get("collect_s")),
+                }
+                job_item["slowdown_vs_r1_reference"] = {
                     "warmup_critic_per_step": ratio(
                         job_item["sfg_warmup_critic_per_step_s"], r1.get("warmup_critic_per_step_s")
                     ),
-                    "train_critic_per_step": ratio(
-                        job_item["sfg_train_critic_per_step_s"], r1.get("train_critic_per_step_s")
-                    ),
-                    "train_actor_per_step": ratio(
-                        job_item["sfg_train_actor_per_step_s"], r1.get("train_actor_per_step_s")
-                    ),
-                    "note": r1.get("note"),
+                    "train_critic_per_step": ratio(critic_mean, r1.get("train_critic_per_step_s")),
+                    "train_actor_per_step": ratio(actor_mean, r1.get("train_actor_per_step_s")),
+                    "note": "r1 numbers are reference only; slowdown uses solo_sfg from this run.",
                 }
+                if stage["name"] in {"sfg_rmpi", "sfg_sfg"} and job.get("tag") in {MAIN_TAG, "sfg_3e-6"}:
+                    slow = job_item["slowdown_vs_solo_sfg"]
+                    estimates[f"{stage['name']}_sfg"] = estimate_1m_seconds(
+                        method="sfg",
+                        solo_job=solo_sfg.get("job"),
+                        collect_slowdown=slow.get("collect_s"),
+                        critic_slowdown=slow.get("train_critic_per_step"),
+                        actor_slowdown=slow.get("train_actor_per_step"),
+                        warmup_critic_slowdown=slow.get("warmup_critic_per_step"),
+                        round_slowdown=slow.get("round_wall"),
+                    )
+            if job["method"] == "rmpi" and stage["name"] == "sfg_rmpi":
+                estimates["sfg_rmpi_rmpi"] = estimate_1m_seconds(
+                    method="rmpi",
+                    solo_job=solo_rmpi_job,
+                    collect_slowdown=(job_item.get("collect_slowdown_vs_solo_rmpi") or {}).get("collect_s"),
+                    critic_slowdown=job_item.get("slowdown_vs_solo_rmpi"),
+                    actor_slowdown=job_item.get("slowdown_vs_solo_rmpi"),
+                    warmup_critic_slowdown=None,
+                    round_slowdown=job_item.get("slowdown_vs_solo_rmpi"),
+                )
             item["jobs"].append(job_item)
         report_stages.append(item)
+    sfg_sfg_stage = next((s for s in report_stages if s["name"] == "sfg_sfg"), None)
     payload = {
         "protocol": PROTOCOL,
         "quick": quick,
@@ -1080,17 +1596,33 @@ def build_report(out_dir: Path, stages: list[dict], quick: bool) -> dict:
         "overlap_rule": (
             "metrics.jsonl has no absolute timestamps, so this script polls new lines every "
             f"{METRICS_POLL_S:.0f}s and records arrival time. A train round starts at the previous "
-            "metrics line (or job start) and ends when its train line arrives. Only rounds whose "
-            "entire interval lies inside the other job's critic-update or train-round periods are "
-            "counted. Warmup collection is not treated as a critic update or train round. "
-            "The first rmpi train round is excluded on both sides because it includes extra critic warmup."
+            "metrics line (or job start) and ends when its train line arrives. Train rounds count only "
+            "when the entire interval lies inside the other job's critic-update or train-round periods. "
+            "Warmup critic counts when overlap with the other job's busy interval is at least "
+            f"{WARMUP_CRITIC_OVERLAP_MIN:.0%}; the report writes the actual ratio. "
+            "If a companion job is stopped by the script and is still in a train round after its last "
+            "metrics line, [last line, stop_t] is added to its busy interval. That unfinished round is "
+            "not used as a complete round in the average. Warmup collection is not treated as a critic "
+            "update or train round. The first rmpi train round is excluded on both sides because it "
+            "includes extra critic warmup."
         ),
         "r1_baseline": r1,
         "solo_rmpi_round_mean_s": solo_mean,
+        "solo_sfg_round_mean_s": solo_sfg.get("round_mean_s"),
+        "solo_sfg_baseline": {
+            "round_mean_s": solo_sfg.get("round_mean_s"),
+            "collect": solo_sfg.get("collect"),
+            "critic_per_step_s": solo_sfg.get("critic_per_step_s"),
+            "actor_per_step_s": solo_sfg.get("actor_per_step_s"),
+            "warmup_critic_per_step_s": solo_sfg.get("warmup_critic_per_step_s"),
+        },
+        "gpu_memory_now": gpu_now,
+        "sfg_sfg_gpu_mem_peak_mib": None if sfg_sfg_stage is None else sfg_sfg_stage.get("gpu_mem_peak_mib"),
+        "estimates_1m": estimates,
         "stages": report_stages,
         "note": (
-            "r1 SFG timing was measured with no other load. Formal F4 is launched by the user; "
-            "this report does not change the concurrency plan."
+            "SFG slowdown uses the solo_sfg stage from this run. r1 SFG timing is listed only as a "
+            "reference. Formal F4 is launched by the user; this report does not change the concurrency plan."
         ),
     }
     (out_dir / "report.json").write_text(json.dumps(payload, indent=2))
@@ -1100,22 +1632,44 @@ def build_report(out_dir: Path, stages: list[dict], quick: bool) -> dict:
         f"- quick: {quick}",
         f"- GPU: {GPU}",
         f"- overlap rule: {payload['overlap_rule']}",
-        f"- r1 baseline: {r1.get('note', 'missing r1 timing.json')}",
+        f"- r1 baseline (reference only): {r1.get('note', 'missing r1 timing.json')}",
+        f"- eval slowdown {EVAL_SLOWDOWN_M2} from {EVAL_SLOWDOWN_SOURCE}",
+        "",
+        "## GPU memory now",
         "",
     ]
+    for gpu in gpu_now:
+        lines.append(
+            f"- GPU{gpu['index']}: total={gpu['memory_total_mib']} MiB free={gpu['memory_free_mib']} MiB "
+            f"used={gpu['memory_used_mib']} MiB"
+        )
+    lines.append(f"- sfg_sfg whole-GPU peak: {payload['sfg_sfg_gpu_mem_peak_mib']} MiB")
+    lines.append("")
+    if estimates:
+        lines.append("## 1M-step same-GPU estimates")
+        lines.append("")
+        for name, est in estimates.items():
+            lines.append(f"- {name}: {est.get('seconds')} s")
+            lines.append(f"  - formula: {est.get('formula')}")
+            lines.append(f"  - eval: {est.get('n_evals')} * {est.get('solo_eval_s')} * {est.get('eval_slowdown')} ({est.get('eval_slowdown_source')})")
+        lines.append("")
     for stage in report_stages:
         flag = "有他人负载" if stage["foreign_load"] else "无他人负载"
         lines.append(f"## {stage['name']} ({stage['status']}, {flag})")
         lines.append("")
         lines.append(f"- GPU peak: {stage['gpu_mem_peak_mib']} MiB")
         lines.append(f"- host peak: {stage['host_mem_peak_mib']} MiB")
+        if stage.get("companion_lr") is not None:
+            lines.append(f"- companion_lr={stage.get('companion_lr')} companion_seed={stage.get('companion_seed')}")
         if stage.get("host_avail_gb_at_start") is not None:
             lines.append(
                 f"- host available at start: {stage['host_avail_gb_at_start']:.2f} GB "
                 f"(required {stage.get('required_host_gb')} GB)"
             )
         for job in stage["jobs"]:
-            slow = job["slowdown_vs_solo_rmpi"]
+            slow = job.get("slowdown_vs_solo_rmpi")
+            if job.get("method") == "sfg" and job.get("slowdown_vs_solo_sfg"):
+                slow = (job.get("slowdown_vs_solo_sfg") or {}).get("round_wall")
             slow_txt = "n/a" if slow is None else f"{slow:.3f}"
             if stage["foreign_load"] and slow is not None:
                 slow_txt += "（有他人负载）"
@@ -1137,14 +1691,39 @@ def build_report(out_dir: Path, stages: list[dict], quick: bool) -> dict:
             for row in excluded_rows:
                 if row.get("reason"):
                     lines.append(f"    - round {row.get('round')}: {row['reason']}")
-            if job["method"] == "sfg":
-                slow_r1 = job.get("slowdown_vs_r1") or {}
+            if job.get("incomplete_train"):
+                inc = job["incomplete_train"]
+                lines.append(f"  - incomplete train busy: [{inc.get('start_t')}, {inc.get('end_t')}]")
+            collect_slow = job.get("collect_slowdown_vs_solo_rmpi") or (job.get("slowdown_vs_solo_sfg") or {})
+            if collect_slow:
                 lines.append(
-                    "  - SFG vs r1 per-step slowdown: "
+                    "  - collect slowdown: "
+                    f"sim={collect_slow.get('sim_s')} infer={collect_slow.get('infer_s')} cache={collect_slow.get('cache_s')}"
+                )
+            if job.get("method") == "sfg" and job.get("sfg_warmup_critic_overlap_ratio") is not None:
+                lines.append(
+                    f"  - warmup critic overlap ratio: {job.get('sfg_warmup_critic_overlap_ratio')} "
+                    f"counted={job.get('sfg_warmup_critic_overlap')}"
+                )
+            if job.get("slowdown_vs_solo_sfg"):
+                slow_sfg = job["slowdown_vs_solo_sfg"]
+                lines.append(
+                    "  - SFG vs solo_sfg: "
+                    f"round={slow_sfg.get('round_wall')} warmup_critic={slow_sfg.get('warmup_critic_per_step')} "
+                    f"train_critic={slow_sfg.get('train_critic_per_step')} actor={slow_sfg.get('train_actor_per_step')}"
+                )
+            if job.get("slowdown_vs_r1_reference"):
+                slow_r1 = job["slowdown_vs_r1_reference"]
+                lines.append(
+                    "  - SFG vs r1 reference: "
                     f"warmup_critic={slow_r1.get('warmup_critic_per_step')} "
                     f"train_critic={slow_r1.get('train_critic_per_step')} "
-                    f"actor={slow_r1.get('train_actor_per_step')} "
-                    f"（r1 无他人负载）"
+                    f"actor={slow_r1.get('train_actor_per_step')}"
+                )
+            if job.get("companion_exit"):
+                info = job["companion_exit"]
+                lines.append(
+                    f"  - companion exited early: reason={info.get('reason')} t={info.get('exit_t')} exit={info.get('exit_code')}"
                 )
             for row in job.get("sfg_rounds") or []:
                 lines.append(
@@ -1167,9 +1746,29 @@ def print_tmux() -> None:
     )
 
 
-def stage_specs(configs: dict[str, Path], quick: bool) -> list[dict]:
+def stage_specs(
+    configs: dict[str, Path],
+    quick: bool,
+    *,
+    companion_lr: float = DEFAULT_COMPANION_LR,
+    companion_seed: int = DEFAULT_COMPANION_SEED,
+) -> list[dict]:
     rmpi_stage2_rounds = STAGE2_RMPI_MAX_ROUNDS["quick" if quick else "formal"]
+    companion = companion_tag(companion_lr, companion_seed)
     return [
+        {
+            "name": "solo_sfg",
+            "jobs": [
+                {
+                    "tag": "sfg_3e-6",
+                    "method": "sfg",
+                    "lr": MAIN_SFG_LR,
+                    "seed": MAIN_SFG_SEED,
+                    "config": configs["sfg_3e-6"],
+                    "max_rounds": PAIRED_TRAIN_ROUNDS,
+                }
+            ],
+        },
         {
             "name": "solo_rmpi",
             "jobs": [
@@ -1187,7 +1786,7 @@ def stage_specs(configs: dict[str, Path], quick: bool) -> list[dict]:
                 {
                     "tag": "sfg_3e-6",
                     "method": "sfg",
-                    "lr": 3e-6,
+                    "lr": MAIN_SFG_LR,
                     "config": configs["sfg_3e-6"],
                     "max_rounds": PAIRED_TRAIN_ROUNDS,
                 },
@@ -1202,20 +1801,27 @@ def stage_specs(configs: dict[str, Path], quick: bool) -> list[dict]:
         },
         {
             "name": "sfg_sfg",
+            "companion_lr": float(companion_lr),
+            "companion_seed": int(companion_seed),
             "jobs": [
                 {
-                    "tag": "sfg_3e-6",
+                    "tag": MAIN_TAG,
                     "method": "sfg",
-                    "lr": 3e-6,
+                    "lr": MAIN_SFG_LR,
+                    "seed": MAIN_SFG_SEED,
+                    "role": "main",
                     "config": configs["sfg_3e-6"],
                     "max_rounds": PAIRED_TRAIN_ROUNDS,
                 },
                 {
-                    "tag": "sfg_3e-5",
+                    "tag": companion,
                     "method": "sfg",
-                    "lr": 3e-5,
-                    "config": configs["sfg_3e-5"],
-                    "max_rounds": PAIRED_TRAIN_ROUNDS,
+                    "lr": float(companion_lr),
+                    "seed": int(companion_seed),
+                    "role": "companion",
+                    "config": configs["companion"],
+                    "max_rounds": COMPANION_SFG_MAX_ROUNDS,
+                    "stop_when": MAIN_TAG,
                 },
             ],
         },
@@ -1226,6 +1832,8 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--quick", action="store_true")
     parser.add_argument("--print-tmux", action="store_true")
+    parser.add_argument("--companion-lr", type=float, default=DEFAULT_COMPANION_LR)
+    parser.add_argument("--companion-seed", type=int, default=DEFAULT_COMPANION_SEED)
     args = parser.parse_args()
     if args.print_tmux:
         print_tmux()
@@ -1233,7 +1841,11 @@ def main() -> None:
     out_dir = REPO / "runs" / "M3" / "timing" / ("concurrency_quick" if args.quick else "concurrency")
     out_dir.mkdir(parents=True, exist_ok=True)
     (REPO / "runs" / "M3" / "logs").mkdir(parents=True, exist_ok=True)
-    configs = quick_configs(out_dir) if args.quick else formal_configs(out_dir)
+    configs = (
+        quick_configs(out_dir, companion_lr=float(args.companion_lr))
+        if args.quick
+        else formal_configs(out_dir, companion_lr=float(args.companion_lr))
+    )
     seed = 0 if args.quick else 100
     env = apply_env()
     InterruptState.requested = False
@@ -1243,7 +1855,12 @@ def main() -> None:
     results = []
     worst = 0
     t0 = time.time()
-    for spec in stage_specs(configs, bool(args.quick)):
+    for spec in stage_specs(
+        configs,
+        bool(args.quick),
+        companion_lr=float(args.companion_lr),
+        companion_seed=int(args.companion_seed),
+    ):
         print(f"stage {spec['name']} start {utc_now()}", flush=True)
         result = run_stage(spec, out_dir, env, seed, quick=bool(args.quick))
         results.append(result)
@@ -1260,8 +1877,8 @@ def main() -> None:
             indent=2,
         )
     )
-    if args.quick and elapsed > 300:
-        print("quick run exceeded 5 minutes", file=sys.stderr)
+    if args.quick and elapsed > 480:
+        print("quick run exceeded 8 minutes", file=sys.stderr)
         worst = 1
     raise SystemExit(worst)
 

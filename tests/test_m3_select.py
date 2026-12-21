@@ -101,6 +101,15 @@ def _fill_phase2(root: Path, sigma: float, scores: dict[float, float]) -> None:
         )
 
 
+def _fill_phase1_rmpi(root: Path, sigma: float) -> None:
+    _write_run(
+        root / "phase1" / f"sigma_{SEL._sigma_tag(sigma)}" / "rmpi",
+        method="rmpi",
+        sigma=sigma,
+        auc=0.50,
+    )
+
+
 class TestSelectRules(unittest.TestCase):
     def test_exactly_one_percentage_point_counts(self):
         means = {0.035: 0.50, 0.07: 0.56, 0.14: 0.57}
@@ -212,6 +221,7 @@ class TestSelectRules(unittest.TestCase):
     def test_phase2_fields_and_elimination(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            _fill_phase1_rmpi(root, 0.07)
             _fill_phase2(root, 0.07, {3e-7: 0.40, 3e-6: 0.50, 3e-5: 0.60})
             cfg_path = root / "phase2" / "sigma_0.070" / "sfg_lr_3e-5" / "config.json"
             cfg = json.loads(cfg_path.read_text())
@@ -222,6 +232,7 @@ class TestSelectRules(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            _fill_phase1_rmpi(root, 0.07)
             _fill_phase2(root, 0.07, {3e-7: 0.40, 3e-6: 0.50, 3e-5: 0.90})
             fail_dir = root / "phase2" / "sigma_0.070" / "sfg_lr_3e-5"
             (fail_dir / "failure.json").write_text(json.dumps({"reason": "non_finite", "quantity": "critic_loss"}))
@@ -233,6 +244,7 @@ class TestSelectRules(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            _fill_phase1_rmpi(root, 0.07)
             _fill_phase2(root, 0.07, {3e-7: 0.55, 3e-6: 0.10, 3e-5: 0.40})
             fail_dir = root / "phase2" / "sigma_0.070" / "sfg_lr_3e-6"
             (fail_dir / "failure.json").write_text(json.dumps({"reason": "non_finite"}))
@@ -243,6 +255,7 @@ class TestSelectRules(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            _fill_phase1_rmpi(root, 0.07)
             _fill_phase2(root, 0.07, {3e-7: 0.1, 3e-6: 0.1, 3e-5: 0.1})
             for lr in SEL.LRS:
                 run_dir = root / "phase2" / "sigma_0.070" / f"sfg_lr_{SEL._lr_tag(lr)}"
@@ -254,6 +267,7 @@ class TestSelectRules(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            _fill_phase1_rmpi(root, 0.07)
             _fill_phase2(root, 0.07, {3e-7: 0.40, 3e-6: 0.50, 3e-5: 0.90})
             fail_dir = root / "phase2" / "sigma_0.070" / "sfg_lr_3e-5"
             (fail_dir / "failure.json").write_text(json.dumps({"reason": "non_finite", "quantity": "critic_loss"}))
@@ -277,6 +291,47 @@ class TestSelectRules(unittest.TestCase):
             self.assertEqual(merged["phase2"]["chosen"], 3e-6)
             self.assertTrue((root / "selection_phase1.json").is_file())
             self.assertTrue((root / "selection_phase2.json").is_file())
+
+    def test_phase2_start_must_match_phase1_rmpi(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _fill_phase1_rmpi(root, 0.07)
+            _fill_phase2(root, 0.07, {3e-7: 0.40, 3e-6: 0.50, 3e-5: 0.60})
+            eval_path = root / "phase2" / "sigma_0.070" / "sfg_lr_3e-6" / "eval.jsonl"
+            row = _eval_row()
+            row["success_flags"] = [0, 0]
+            eval_path.write_text(json.dumps(row) + "\n")
+            result, problems = SEL.collect_phase2(root, 0.07, check=True)
+            self.assertTrue(problems)
+            self.assertEqual(result, {})
+            self.assertTrue(any("success_flags" in p for p in problems))
+
+    def test_phase2_single_remaining_lr_still_checks_phase1(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _fill_phase1_rmpi(root, 0.07)
+            _fill_phase2(root, 0.07, {3e-7: 0.40, 3e-6: 0.50, 3e-5: 0.90})
+            for lr in (3e-7, 3e-5):
+                fail_dir = root / "phase2" / "sigma_0.070" / f"sfg_lr_{SEL._lr_tag(lr)}"
+                (fail_dir / "failure.json").write_text(json.dumps({"reason": "non_finite"}))
+                (fail_dir / "summary.json").unlink()
+            metrics_path = root / "phase2" / "sigma_0.070" / "sfg_lr_3e-6" / "metrics.jsonl"
+            row = _warmup_row(0.07)
+            row["env_steps"] = 999
+            metrics_path.write_text(json.dumps(row) + "\n")
+            result, problems = SEL.collect_phase2(root, 0.07, check=True)
+            self.assertTrue(problems)
+            self.assertEqual(result, {})
+            self.assertTrue(any("warmup.env_steps" in p for p in problems))
+
+    def test_phase2_missing_phase1_rmpi_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _fill_phase2(root, 0.07, {3e-7: 0.40, 3e-6: 0.50, 3e-5: 0.60})
+            result, problems = SEL.collect_phase2(root, 0.07, check=True)
+            self.assertTrue(problems)
+            self.assertEqual(result, {})
+            self.assertTrue(any("missing phase-1 rmpi" in p for p in problems))
 
     def test_cli_mismatch_writes_nothing_and_demo_refuses_configs(self):
         with tempfile.TemporaryDirectory() as tmp:

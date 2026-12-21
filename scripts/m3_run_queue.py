@@ -38,6 +38,7 @@ MIN_GPU_FREE_MIB = 11.0 * 1024.0
 RESOURCE_POLL_S = 60.0
 RESOURCE_LOG_EVERY_S = 600.0
 STOP_TIMEOUT_S = 30.0
+STARTUP_SETTLE_S = 60.0
 INTERRUPT_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 
@@ -188,10 +189,29 @@ def _close(a, b) -> bool:
         return a == b
 
 
+def read_json_dict(path: Path) -> dict | None:
+    """Return a JSON object, or None if the file is missing, empty, unreadable, or not a dict."""
+    try:
+        if not path.is_file():
+            return None
+        text = path.read_text()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not str(text).strip():
+        return None
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    return payload
+
+
 def config_matches(path: Path, expect: dict) -> bool:
-    if not path.is_file():
+    payload = read_json_dict(path)
+    if payload is None:
         return False
-    payload = json.loads(path.read_text())
     for key, value in expect.items():
         if key not in payload:
             return False
@@ -211,7 +231,9 @@ def job_complete(job: dict) -> bool:
         return False
     if not config_matches(config_path, job["expect"]):
         return False
-    summary = json.loads(summary_path.read_text())
+    summary = read_json_dict(summary_path)
+    if summary is None:
+        return False
     end_steps = summary.get("end_steps", summary.get("env_steps", 0))
     try:
         return float(end_steps) >= float(BUDGET)
@@ -294,8 +316,19 @@ def host_avail_gb() -> float:
 
 def gpu_free_mib(gpu: int) -> float:
     override = _resource_override()
-    if override is not None and "gpu_free_mib" in override:
-        return float(override["gpu_free_mib"])
+    if override is not None:
+        per_gpu_key = f"gpu{int(gpu)}_free_mib"
+        if per_gpu_key in override:
+            return float(override[per_gpu_key])
+        if "gpu_free_mib" in override:
+            value = override["gpu_free_mib"]
+            if isinstance(value, dict):
+                if str(int(gpu)) in value:
+                    return float(value[str(int(gpu))])
+                if int(gpu) in value:
+                    return float(value[int(gpu)])
+            else:
+                return float(value)
     out = subprocess.check_output(
         [
             "nvidia-smi",
@@ -323,9 +356,10 @@ def resources_ok(gpu: int) -> tuple[bool, str]:
 
 
 class FileLock:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, inheritable: bool = True):
         self.path = Path(path)
         self.fd: int | None = None
+        self.inheritable = bool(inheritable)
 
     def acquire(self, *, blocking: bool) -> bool:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -336,7 +370,7 @@ class FileLock:
         except BlockingIOError:
             os.close(fd)
             return False
-        os.set_inheritable(fd, True)
+        os.set_inheritable(fd, self.inheritable)
         os.ftruncate(fd, 0)
         os.lseek(fd, 0, os.SEEK_SET)
         os.write(fd, f"{os.getpid()}\n".encode())
@@ -385,14 +419,21 @@ def wait_for_resources(gpu: int, log) -> None:
         interruptible_sleep(poll_seconds())
 
 
+def try_sfg_slot(lock_dir: Path, gpu: int) -> FileLock | None:
+    for index in range(int(MAX_SFG_PER_GPU)):
+        lock = FileLock(lock_dir / f"sfg_gpu{int(gpu)}_slot{index}.lock")
+        if lock.acquire(blocking=False):
+            return lock
+    return None
+
+
 def acquire_sfg_slot(lock_dir: Path, gpu: int, log) -> FileLock:
     last_log = 0.0
     while True:
         check_interrupt()
-        for index in range(int(MAX_SFG_PER_GPU)):
-            lock = FileLock(lock_dir / f"sfg_gpu{int(gpu)}_slot{index}.lock")
-            if lock.acquire(blocking=False):
-                return lock
+        lock = try_sfg_slot(lock_dir, gpu)
+        if lock is not None:
+            return lock
         now = time.time()
         if last_log == 0.0 or (now - last_log) >= log_every_seconds():
             log(
@@ -401,6 +442,29 @@ def acquire_sfg_slot(lock_dir: Path, gpu: int, log) -> FileLock:
             )
             last_log = now
         interruptible_sleep(min(poll_seconds(), 1.0) if os.environ.get("M3_QUEUE_POLL_S") else 5.0)
+
+
+def acquire_startup_lock(lock_dir: Path, log) -> FileLock:
+    lock = FileLock(lock_dir / "startup.lock", inheritable=False)
+    last_log = 0.0
+    while True:
+        check_interrupt()
+        if lock.acquire(blocking=False):
+            return lock
+        now = time.time()
+        if last_log == 0.0 or (now - last_log) >= log_every_seconds():
+            log(f"{utc_now()} waiting for startup lock")
+            last_log = now
+        interruptible_sleep(0.2)
+
+
+def wait_startup_settle(proc: subprocess.Popen, seconds: float = STARTUP_SETTLE_S) -> None:
+    deadline = time.time() + max(float(seconds), 0.0)
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            return
+        check_interrupt()
+        time.sleep(0.1)
 
 
 def job_needs_run(job: dict, retry_failed: bool, force: bool) -> bool:
@@ -621,11 +685,18 @@ def run_worker(args: argparse.Namespace) -> int:
     current_proc: subprocess.Popen | None = None
     current_job_lock: FileLock | None = None
     current_slot: FileLock | None = None
+    current_startup: FileLock | None = None
     current_job: dict | None = None
     current_started: str | None = None
 
     def log(message: str) -> None:
         print(message, flush=True)
+
+    def release_startup_lock() -> None:
+        nonlocal current_startup
+        if current_startup is not None:
+            current_startup.release()
+            current_startup = None
 
     def release_held_locks() -> None:
         nonlocal current_job_lock, current_slot
@@ -635,6 +706,7 @@ def run_worker(args: argparse.Namespace) -> int:
         if current_slot is not None:
             current_slot.release()
             current_slot = None
+        release_startup_lock()
 
     try:
         while True:
@@ -648,8 +720,25 @@ def run_worker(args: argparse.Namespace) -> int:
             )
             if not pending:
                 break
+            wait_for_resources(gpu, log)
+            current_startup = acquire_startup_lock(lock_dir, log)
+            ok, _detail = resources_ok(gpu)
+            if not ok:
+                release_startup_lock()
+                interruptible_sleep(min(poll_seconds(), 0.5) if os.environ.get("M3_QUEUE_POLL_S") else 2.0)
+                continue
             if phase == 2:
-                current_slot = acquire_sfg_slot(lock_dir, gpu, log)
+                current_slot = try_sfg_slot(lock_dir, gpu)
+                if current_slot is None:
+                    release_startup_lock()
+                    log(
+                        f"{utc_now()} waiting for SFG slot on gpu {gpu} "
+                        f"(max {MAX_SFG_PER_GPU} per GPU)"
+                    )
+                    interruptible_sleep(
+                        min(poll_seconds(), 1.0) if os.environ.get("M3_QUEUE_POLL_S") else 5.0
+                    )
+                    continue
             claimed = claim_job(
                 jobs,
                 retry_failed=bool(args.retry_failed),
@@ -660,6 +749,7 @@ def run_worker(args: argparse.Namespace) -> int:
                 if current_slot is not None:
                     current_slot.release()
                     current_slot = None
+                release_startup_lock()
                 interruptible_sleep(min(poll_seconds(), 0.5) if os.environ.get("M3_QUEUE_POLL_S") else 2.0)
                 continue
             job, job_lock = claimed
@@ -674,25 +764,25 @@ def run_worker(args: argparse.Namespace) -> int:
             try:
                 if not job_needs_run(job, bool(args.retry_failed), bool(args.force)):
                     skipped = True
+                elif (not args.force) and job_complete(job):
+                    skipped = True
                 else:
-                    wait_for_resources(gpu, log)
-                    if (not args.force) and job_complete(job):
-                        skipped = True
-                    else:
-                        Path(job["out"]).mkdir(parents=True, exist_ok=True)
-                        Path(job["log"]).parent.mkdir(parents=True, exist_ok=True)
-                        cmd = format_dummy(args.dummy_cmd, job) if args.dummy_cmd else train_command(job)
-                        pass_fds = [job_lock.fileno()]
-                        if current_slot is not None:
-                            pass_fds.append(current_slot.fileno())
-                        proc = launch_job(cmd, Path(job["log"]), env, pass_fds)
-                        current_proc = proc
-                        code = wait_for_job(proc)
-                        current_proc = None
-                        if code != 0:
-                            worst = code if worst == 0 else worst
-                            if not job_complete(job):
-                                write_failure(job, code)
+                    Path(job["out"]).mkdir(parents=True, exist_ok=True)
+                    Path(job["log"]).parent.mkdir(parents=True, exist_ok=True)
+                    cmd = format_dummy(args.dummy_cmd, job) if args.dummy_cmd else train_command(job)
+                    pass_fds = [job_lock.fileno()]
+                    if current_slot is not None:
+                        pass_fds.append(current_slot.fileno())
+                    proc = launch_job(cmd, Path(job["log"]), env, pass_fds)
+                    current_proc = proc
+                    wait_startup_settle(proc, STARTUP_SETTLE_S)
+                    release_startup_lock()
+                    code = wait_for_job(proc)
+                    current_proc = None
+                    if code != 0:
+                        worst = code if worst == 0 else worst
+                        if not job_complete(job):
+                            write_failure(job, code)
             except WorkerInterrupted:
                 begin_cleanup()
                 interrupted = True
@@ -763,6 +853,7 @@ def run_worker(args: argparse.Namespace) -> int:
         signum = InterruptState.signum or 1
         return 128 + int(signum) if int(signum) > 0 else 1
     finally:
+        release_held_locks()
         worker_lock.release()
     return worst
 

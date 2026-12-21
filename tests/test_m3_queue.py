@@ -15,33 +15,49 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 PY = sys.executable
 QUEUE = REPO / "scripts" / "m3_run_queue.py"
+TMP_ROOT = Path("/tmp/rmpi_m3_r5")
+DEFAULT_RESOURCE = TMP_ROOT / "queue_default_resources.json"
 
 
-def _run(args, timeout=40, env=None):
+def _test_env(env=None):
     merged = os.environ.copy()
     if env:
         merged.update(env)
+    if not merged.get("M3_QUEUE_RESOURCE_FILE"):
+        TMP_ROOT.mkdir(parents=True, exist_ok=True)
+        DEFAULT_RESOURCE.write_text(
+            json.dumps(
+                {
+                    "host_avail_gb": 200.0,
+                    "gpu_free_mib": 20000.0,
+                    "gpu0_free_mib": 20000.0,
+                    "gpu1_free_mib": 20000.0,
+                }
+            )
+        )
+        merged["M3_QUEUE_RESOURCE_FILE"] = str(DEFAULT_RESOURCE)
+    return merged
+
+
+def _run(args, timeout=40, env=None):
     return subprocess.run(
         [PY, "-B", str(QUEUE), *args],
         cwd=str(REPO),
         capture_output=True,
         text=True,
         timeout=timeout,
-        env=merged,
+        env=_test_env(env),
     )
 
 
 def _popen(args, env=None):
-    merged = os.environ.copy()
-    if env:
-        merged.update(env)
     return subprocess.Popen(
         [PY, "-B", str(QUEUE), *args],
         cwd=str(REPO),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        env=merged,
+        env=_test_env(env),
         start_new_session=True,
     )
 
@@ -492,6 +508,192 @@ class TestQueue(unittest.TestCase):
                 stdout, stderr = proc.communicate(timeout=40)
                 self.assertEqual(proc.returncode, 0, stdout + stderr)
             self.assertEqual(int(peak.read_text()), 1)
+
+    def test_gpu0_short_memory_gpu1_runs_all_fifteen(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            resource = root / "resources.json"
+            resource.write_text(
+                json.dumps({"host_avail_gb": 200.0, "gpu0_free_mib": 100.0, "gpu1_free_mib": 20000.0})
+            )
+            marker = root / "order.txt"
+            expect_path = _expect_map(root)
+            dummy = (
+                f"mkdir -p {{out}}; "
+                f"( flock 9; echo {{name}} >> {marker} ) 9>{root / 'marker.lock'}; "
+                f"{_complete_suffix(expect_path)}"
+            )
+            env = {
+                "M3_QUEUE_RESOURCE_FILE": str(resource),
+                "M3_QUEUE_POLL_S": "0.2",
+                "M3_QUEUE_LOG_S": "0.2",
+            }
+            gpu0 = _popen(_common(root, 0, dummy), env=env)
+            gpu1_args = _common(root, 1, dummy)
+            gpu1_args[gpu1_args.index("--gpu") + 1] = "1"
+            gpu1 = _popen(gpu1_args, env=env)
+            stdout, stderr = gpu1.communicate(timeout=60)
+            self.assertEqual(gpu1.returncode, 0, stdout + stderr)
+            names = marker.read_text().splitlines()
+            self.assertEqual(len(names), 15)
+            self.assertEqual(len(set(names)), 15)
+            self.assertIsNone(gpu0.poll())
+            os.kill(gpu0.pid, signal.SIGTERM)
+            gpu0.communicate(timeout=10)
+
+    def test_three_workers_do_not_pass_together_when_memory_fits_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            resource = root / "resources.json"
+            resource.write_text(json.dumps({"host_avail_gb": 65.0, "gpu_free_mib": 20000}))
+            starts = root / "starts.txt"
+            live = root / "live.txt"
+            live.write_text("0")
+            peak = root / "peak.txt"
+            peak.write_text("0")
+            expect_path = _expect_map(root)
+            helper = root / "hold_one.py"
+            helper.write_text(
+                "import fcntl, json, time\n"
+                "from pathlib import Path\n"
+                f"resource = Path({str(resource)!r})\n"
+                f"starts = Path({str(starts)!r})\n"
+                f"live = Path({str(live)!r})\n"
+                f"peak = Path({str(peak)!r})\n"
+                f"lock = Path({str(root / 'live.lock')!r})\n"
+                "lock.touch()\n"
+                "with lock.open('a+') as handle:\n"
+                "    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)\n"
+                "    value = int(live.read_text() or '0') + 1\n"
+                "    live.write_text(str(value))\n"
+                "    peak.write_text(str(max(int(peak.read_text() or '0'), value)))\n"
+                "    prev = starts.read_text() if starts.exists() else ''\n"
+                "    starts.write_text(prev + 'start\\n')\n"
+                "resource.write_text(json.dumps({'host_avail_gb': 1.0, 'gpu_free_mib': 20000}))\n"
+                "time.sleep(1.2)\n"
+                "with lock.open('a+') as handle:\n"
+                "    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)\n"
+                "    left = int(live.read_text() or '0') - 1\n"
+                "    live.write_text(str(left))\n"
+                "    if left <= 0:\n"
+                "        resource.write_text(json.dumps({'host_avail_gb': 65.0, 'gpu_free_mib': 20000}))\n"
+            )
+            dummy = f"mkdir -p {{out}}; {PY} {helper}; {_complete_suffix(expect_path)}"
+            env = {
+                "M3_QUEUE_RESOURCE_FILE": str(resource),
+                "M3_QUEUE_POLL_S": "0.2",
+                "M3_QUEUE_LOG_S": "0.2",
+            }
+            procs = [_popen(_common(root, worker, dummy), env=env) for worker in (0, 1, 2)]
+            time.sleep(2.0)
+            self.assertEqual(int(peak.read_text()), 1, starts.read_text() if starts.exists() else "")
+            for proc in procs:
+                stdout, stderr = proc.communicate(timeout=90)
+                self.assertEqual(proc.returncode, 0, stdout + stderr)
+            self.assertEqual(int(peak.read_text()), 1)
+
+    def test_corrupted_result_files_are_rerun(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            qmod = _load_queue()
+            jobs = qmod.phase1_jobs()
+            for job in jobs:
+                _write_complete(job, root / "jobs" / job["name"])
+            cases = [
+                (jobs[0], "config.json", ""),
+                (jobs[1], "summary.json", "{"),
+                (jobs[2], "config.json", "[]"),
+                (jobs[3], "summary.json", None),
+            ]
+            for job, name, content in cases:
+                path = root / "jobs" / job["name"] / name
+                if content is None:
+                    path.write_text("{}")
+                    path.chmod(0)
+                else:
+                    path.write_text(content)
+            marker = root / "order.txt"
+            expect_path = _expect_map(root)
+            dummy = (
+                f"mkdir -p {{out}}; rm -f {{out}}/config.json {{out}}/summary.json; "
+                f"echo {{name}} >> {marker}; {_complete_suffix(expect_path)}"
+            )
+            try:
+                proc = _run(_common(root, 0, dummy), timeout=40)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                names = marker.read_text().splitlines()
+                self.assertEqual(sorted(names), sorted(job["name"] for job, _, _ in cases))
+            finally:
+                unread = root / "jobs" / jobs[3]["name"] / "summary.json"
+                if unread.exists():
+                    unread.chmod(0o644)
+
+    def test_r4_and_new_workers_share_fifteen_jobs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            r4 = root / "m3_run_queue_r4.py"
+            shown = subprocess.run(
+                ["git", "show", "81e37bd:scripts/m3_run_queue.py"],
+                cwd=str(REPO),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(shown.returncode, 0, shown.stderr)
+            r4.write_text(shown.stdout)
+            marker = root / "order.txt"
+            expect_path = _expect_map(root)
+            dummy = (
+                f"mkdir -p {{out}}; "
+                f"( flock 9; echo {{name}} >> {marker} ) 9>{root / 'marker.lock'}; "
+                f"{_complete_suffix(expect_path)}"
+            )
+            new_proc = _popen(_common(root, 0, dummy))
+            old_args = _common(root, 1, dummy)
+            old_proc = subprocess.Popen(
+                [PY, "-B", str(r4), *old_args],
+                cwd=str(REPO),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=_test_env(),
+                start_new_session=True,
+            )
+            for proc in (new_proc, old_proc):
+                stdout, stderr = proc.communicate(timeout=60)
+                self.assertEqual(proc.returncode, 0, stdout + stderr)
+            names = marker.read_text().splitlines()
+            self.assertEqual(len(names), 15)
+            self.assertEqual(len(set(names)), 15)
+
+    def test_signal_while_waiting_for_startup_lock_exits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lock_dir = root / "locks"
+            lock_dir.mkdir()
+            holder = subprocess.Popen(
+                [
+                    PY,
+                    "-c",
+                    "import fcntl, os, time, pathlib; p=pathlib.Path(%r); p.parent.mkdir(parents=True, exist_ok=True); fd=os.open(p, os.O_RDWR|os.O_CREAT); fcntl.flock(fd, fcntl.LOCK_EX); time.sleep(30)"
+                    % str(lock_dir / "startup.lock"),
+                ],
+                start_new_session=True,
+            )
+            try:
+                time.sleep(0.3)
+                dummy = "mkdir -p {out}; echo ran > {out}/ran.txt"
+                proc = _popen(_common(root, 0, dummy))
+                time.sleep(0.6)
+                self.assertIsNone(proc.poll())
+                self.assertFalse(list((root / "jobs").glob("*/ran.txt")))
+                os.kill(proc.pid, signal.SIGTERM)
+                stdout, stderr = proc.communicate(timeout=10)
+                self.assertNotEqual(proc.returncode, 0, stdout + stderr)
+                self.assertFalse(list((root / "jobs").glob("*/ran.txt")))
+            finally:
+                if holder.poll() is None:
+                    os.kill(holder.pid, signal.SIGTERM)
+                    holder.wait(timeout=5)
 
 
 class TestStartAndCleanup(unittest.TestCase):
