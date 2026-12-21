@@ -74,7 +74,8 @@ def calibrate(theta: Tensor, directions: list[Tensor], tape: Tape, sigma: float,
               min_ratio: float = 0.5, shrink: bool = True,
               inverse_root: Optional[Tensor] = None,
               replay_gram: Optional[Tensor] = None,
-              action_rms_cap: Optional[float] = None) -> tuple[Tensor, dict]:
+              action_rms_cap: Optional[float] = None,
+              action_rms_aim: float = 1.0) -> tuple[Tensor, dict]:
     """Estimate the projected return derivative and screen the actual update.
 
     Keep theta and directions fixed throughout collection. Use the original
@@ -123,7 +124,7 @@ def calibrate(theta: Tensor, directions: list[Tensor], tape: Tape, sigma: float,
     initial = min(1., param_rms_cap / max(float(rms(delta)), 1e-20))
     if action_rms_cap is not None:
         linear_rms = float(rms(response_cols @ coef))
-        initial = min(initial, action_rms_cap / max(linear_rms, 1e-20))
+        initial = min(initial, action_rms_aim * action_rms_cap / max(linear_rms, 1e-20))
     report.update(snr_proxy=float(e / (v + 1e-12)), first_derivative=float(grad[0]),
                   reason="screen rejected")
     for j in range(halvings + 1):

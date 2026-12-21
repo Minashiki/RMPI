@@ -30,8 +30,9 @@ def evaluate_policy(
     n_scenes: int = 200,
     max_steps: int = 400,
     chunk: int = 16,
+    eval_set: str = "formal",
 ) -> dict:
-    seeds = eval_scene_seeds(n_scenes)
+    seeds = eval_scene_seeds(n_scenes, eval_set=eval_set)
     num_envs = vec.num_envs
     successes = []
     lengths = []

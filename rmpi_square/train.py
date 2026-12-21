@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import time
+import traceback
 from pathlib import Path
 
 import numpy as np
@@ -48,6 +49,21 @@ def append_jsonl(path: Path, row: dict) -> None:
         handle.write(json.dumps(row, default=json_default) + "\n")
 
 
+def cleanup_run_outputs(out: Path) -> None:
+    """Remove previous run files in this output directory. Do not recurse."""
+    for name in ("metrics.jsonl", "eval.jsonl", "summary.json", "failure.json"):
+        path = out / name
+        if path.is_file():
+            path.unlink()
+    for path in out.glob("theta_step_*.safetensors"):
+        if path.is_file() and path.parent == out:
+            path.unlink()
+
+
+def write_failure(out: Path, payload: dict) -> None:
+    (out / "failure.json").write_text(json.dumps(payload, indent=2, default=json_default))
+
+
 def encode_batch(adapter, batch):
     return adapter.encode({k: v.to(adapter.device) for k, v in batch.items()})
 
@@ -76,6 +92,7 @@ def maybe_eval(state, force: bool = False, allow_duplicate: bool = False) -> Non
         n_scenes=int(cfg["eval_scenes"]),
         max_steps=int(cfg["horizon_steps"]),
         chunk=int(cfg["n_action_steps"]),
+        eval_set=str(cfg.get("eval_set", "formal")),
     )
     result["seconds"] = time.perf_counter() - t0
     result["env_steps"] = int(steps)
@@ -186,74 +203,78 @@ def main() -> None:
     if not out.is_absolute():
         out = REPO_ROOT / out
     out.mkdir(parents=True, exist_ok=True)
+    cleanup_run_outputs(out)
     (out / "config.json").write_text(json.dumps({k: v for k, v in cfg.items() if not str(k).startswith("_")}, indent=2, default=json_default))
     (out / "git_hash.txt").write_text(git_hash() + "\n")
 
-    device = resolve_device(args.device)
-    adapter = load_adapter(device=device, n_action_steps=int(cfg["n_action_steps"]), zero_sampling=True, source="ema_safetensors")
-    dummy = adapter.encode(
-        {
-            "observation.state": torch.zeros(1, 9, device=adapter.device),
-            "observation.images.agentview": torch.zeros(1, 3, 84, 84, device=adapter.device),
-        }
+    torch.set_num_threads(int(cfg["cpu_threads"]))
+    print(
+        f"cpu_threads={int(cfg['cpu_threads'])} torch_num_threads={torch.get_num_threads()}",
+        flush=True,
     )
-    feat_dim = int(dummy.shape[-1])
-    critics = CriticBundle(
-        feat_dim,
-        action_dim=int(cfg["D"]),
-        hidden=int(cfg.get("critic_hidden", 512)),
-        device=device,
-        seed=int(args.seed),
-        lr=float(cfg["critic_lr"]),
-        tau=float(cfg["target_tau"]),
-    )
-    method = make_method(args.method, cfg, adapter, critics, device)
-    vec = SyncVectorSquare(
-        int(cfg["num_envs"]),
-        camera_size=int(cfg.get("camera_size", 84)),
-        render_gpu_device_id=render_device_id(),
-    )
-    if device == "cuda":
-        torch.cuda.reset_peak_memory_stats()
-
-    state = {
-        "cfg": cfg,
-        "adapter": adapter,
-        "critics": critics,
-        "method": method,
-        "vec": vec,
-        "replay": ReplayBuffer(gamma=float(cfg["gamma"])),
-        "out": out,
-        "eval_path": out / "eval.jsonl",
-        "metrics_path": out / "metrics.jsonl",
-        "env_steps": 0,
-        "round_idx": 0,
-        "episode_id": 0,
-        "eval_curve": [],
-        "last_eval_bucket": 0,
-        "last_eval_steps": None,
-        "eval_s": 0.0,
-        "online_success": 0,
-        "online_episodes": 0,
-        "gen_v": torch_generator(args.seed, 21),
-        "gen_q1": torch_generator(args.seed, 22),
-        "gen_q2": torch_generator(args.seed, 23),
-        "first_train": True,
-        "no_eval": bool(args.no_eval),
-        "device": device,
-    }
-    metrics_path = state["metrics_path"]
-    if metrics_path.exists():
-        metrics_path.unlink()
-    if state["eval_path"].exists():
-        state["eval_path"].unlink()
-
-    def peak_mb() -> float:
-        if device == "cuda" and torch.cuda.is_available():
-            return torch.cuda.max_memory_allocated() / (1024**2)
-        return 0.0
-
+    vec = None
+    state = {"env_steps": 0, "round_idx": 0}
     try:
+        device = resolve_device(args.device)
+        adapter = load_adapter(device=device, n_action_steps=int(cfg["n_action_steps"]), zero_sampling=True, source="ema_safetensors")
+        dummy = adapter.encode(
+            {
+                "observation.state": torch.zeros(1, 9, device=adapter.device),
+                "observation.images.agentview": torch.zeros(1, 3, 84, 84, device=adapter.device),
+            }
+        )
+        feat_dim = int(dummy.shape[-1])
+        critics = CriticBundle(
+            feat_dim,
+            action_dim=int(cfg["D"]),
+            hidden=int(cfg.get("critic_hidden", 512)),
+            device=device,
+            seed=int(args.seed),
+            lr=float(cfg["critic_lr"]),
+            tau=float(cfg["target_tau"]),
+        )
+        method = make_method(args.method, cfg, adapter, critics, device)
+        vec = SyncVectorSquare(
+            int(cfg["num_envs"]),
+            camera_size=int(cfg.get("camera_size", 84)),
+            render_gpu_device_id=render_device_id(),
+        )
+        if device == "cuda":
+            torch.cuda.reset_peak_memory_stats()
+
+        state = {
+            "cfg": cfg,
+            "adapter": adapter,
+            "critics": critics,
+            "method": method,
+            "vec": vec,
+            "replay": ReplayBuffer(gamma=float(cfg["gamma"])),
+            "out": out,
+            "eval_path": out / "eval.jsonl",
+            "metrics_path": out / "metrics.jsonl",
+            "env_steps": 0,
+            "round_idx": 0,
+            "episode_id": 0,
+            "eval_curve": [],
+            "last_eval_bucket": 0,
+            "last_eval_steps": None,
+            "eval_s": 0.0,
+            "online_success": 0,
+            "online_episodes": 0,
+            "gen_v": torch_generator(args.seed, 21),
+            "gen_q1": torch_generator(args.seed, 22),
+            "gen_q2": torch_generator(args.seed, 23),
+            "first_train": True,
+            "no_eval": bool(args.no_eval),
+            "device": device,
+        }
+        metrics_path = state["metrics_path"]
+
+        def peak_mb() -> float:
+            if device == "cuda" and torch.cuda.is_available():
+                return torch.cuda.max_memory_allocated() / (1024**2)
+            return 0.0
+
         maybe_eval(state, force=True)
         if args.method == "frozen":
             maybe_eval(state, force=True, allow_duplicate=True)
@@ -353,6 +374,35 @@ def main() -> None:
             if not args.eval_end_only:
                 maybe_eval(state, force=False)
 
+        if hasattr(method, "after_warmup"):
+            method.bind_replay(state["replay"])
+            t_warm_q = time.perf_counter()
+            warm_q = method.after_warmup(state["replay"], int(state["env_steps"]))
+            warm_q_s = time.perf_counter() - t_warm_q
+            append_jsonl(
+                metrics_path,
+                {
+                    "round": warmup_rounds,
+                    "phase": "sfg_warmup_critic",
+                    "env_steps": state["env_steps"],
+                    "n_episodes": 0,
+                    "successes": 0,
+                    "mean_length": 0.0,
+                    "reason": "sfg_warmup_critic",
+                    "q_steps": warm_q.get("q_steps", 0),
+                    "q_loss": warm_q.get("q_loss", 0.0),
+                    "critic_s": warm_q.get("critic_s", warm_q_s),
+                    "probe_size": warm_q.get("probe_size", 0),
+                    "train_s": warm_q_s,
+                    "gpu_mem_peak_mb": peak_mb(),
+                },
+            )
+            print(
+                f"sfg warmup critic steps={warm_q.get('q_steps')} "
+                f"probe={warm_q.get('probe_size')} time={warm_q_s:.1f}s",
+                flush=True,
+            )
+
         round_idx = warmup_rounds
         while state["env_steps"] < budget:
             if max_rounds is not None and trained_rounds >= max_rounds:
@@ -369,6 +419,8 @@ def main() -> None:
             es_params = getattr(method, "es_params", None)
             episodes, stats = run_collect(state, n, law, es_params=es_params)
             cache_s = cache_new_episodes(state, episodes)
+            if hasattr(method, "bind_replay"):
+                method.bind_replay(state["replay"])
             t_upd = time.perf_counter()
             _theta, update_info = method.end_round(episodes)
             update_s = time.perf_counter() - t_upd
@@ -398,6 +450,17 @@ def main() -> None:
                 )},
                 **train_info,
             }
+            for key in (
+                "q_steps", "q_loss",
+                "actor_loss", "abs_q_mean", "actor_steps", "commit_count",
+                "commit_d", "commit_d_committed", "commit_alpha", "commit_d_mean",
+                "commit_d_committed_mean", "commit_alpha_mean",
+                "projection_rate", "commit_paths", "critic_s", "actor_s", "proj_s",
+                "critic_updates_total", "actor_updates_total", "commits_total",
+                "probe_action_rms",
+            ):
+                if key in update_info:
+                    row[key] = update_info[key]
             append_jsonl(metrics_path, row)
             print(
                 f"train round={round_idx} steps={state['env_steps']} success={stats['successes']}/{n} "
@@ -422,8 +485,33 @@ def main() -> None:
         }
         (out / "summary.json").write_text(json.dumps(summary, indent=2, default=json_default))
         print(json.dumps({k: summary[k] for k in ("method", "env_steps", "auc", "final_success")}), flush=True)
+    except FloatingPointError as exc:
+        write_failure(
+            out,
+            {
+                "reason": "non_finite",
+                "quantity": getattr(exc, "quantity", str(exc)),
+                "message": str(exc),
+                "env_steps": int(state["env_steps"]),
+                "round": int(state["round_idx"]),
+            },
+        )
+        raise SystemExit(1) from exc
+    except Exception as exc:
+        write_failure(
+            out,
+            {
+                "reason": type(exc).__name__,
+                "message": str(exc),
+                "traceback": traceback.format_exc(),
+                "env_steps": int(state["env_steps"]),
+                "round": int(state["round_idx"]),
+            },
+        )
+        raise
     finally:
-        vec.close()
+        if vec is not None:
+            vec.close()
 
 
 if __name__ == "__main__":

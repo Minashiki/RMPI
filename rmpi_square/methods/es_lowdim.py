@@ -124,7 +124,12 @@ class ESLowDim(RMPIFamily):
         lin = response(full, self.theta, unit, fd) * delta.norm()
         linear_rms = float(rms(lin))
         initial = min(1.0, float(self.cfg["parameter_rms"]) / max(float(rms(delta)), 1e-20))
-        initial = min(initial, float(self.cfg["action_rms_cap"]) / max(linear_rms, 1e-20))
+        initial = min(
+            initial,
+            float(self.cfg.get("action_rms_aim", 1.0))
+            * float(self.cfg["action_rms_cap"])
+            / max(linear_rms, 1e-20),
+        )
         accepted = False
         scale = 0.0
         action_rms = 0.0

@@ -80,6 +80,7 @@ class FullChainPG(Method):
             inverse_root=None,
             replay_gram=None,
             action_rms_cap=float(self.cfg["action_rms_cap"]),
+            action_rms_aim=float(self.cfg.get("action_rms_aim", 1.0)),
         )
         self.theta = new_theta.detach()
         info.update(report)

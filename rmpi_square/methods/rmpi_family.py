@@ -14,6 +14,7 @@ from rmpi_square.methods.common import (
     action_diagnostics,
     build_old_batch,
     direction_diagnostics,
+    finish_block,
     isotropic_law,
     make_tape,
     replace_law_trace,
@@ -117,7 +118,7 @@ class RMPIFamily(Method):
                         first_derivative=0.0, snr_proxy=0.0, calls=0, param_rms=0.0)
             return self.theta, info
         try:
-            new_theta, report = self.block.finish(tape)
+            new_theta, report = finish_block(self.block, tape, self.cfg)
         except ValueError as exc:
             if REPLAY_MISMATCH_MARK not in str(exc):
                 raise

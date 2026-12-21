@@ -1,6 +1,7 @@
 """Shared helpers for actor updates."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from typing import Callable
 
 import numpy as np
@@ -19,6 +20,40 @@ from rmpi_square.rollout import unnormalize_chunk
 
 
 REPLAY_MISMATCH_MARK = "could not replay the clean actions"
+
+
+def action_rms_aim_from_cfg(cfg: dict) -> float:
+    return float(cfg.get("action_rms_aim", 1.0))
+
+
+@contextmanager
+def calibrate_with_action_rms_aim(aim: float):
+    """Inject action_rms_aim into Block.finish without editing policy_update.py.
+
+    ``Block.finish`` calls ``policy_update.calibrate`` and cannot pass the new
+    keyword. Methods 4, 5 and 7 still go through ``Block.finish``.
+    """
+    import policy_update
+
+    orig = policy_update.calibrate
+
+    def wrapped(*args, **kwargs):
+        kwargs.setdefault("action_rms_aim", float(aim))
+        return orig(*args, **kwargs)
+
+    policy_update.calibrate = wrapped
+    try:
+        yield
+    finally:
+        policy_update.calibrate = orig
+
+
+def finish_block(block, tape, cfg: dict):
+    aim = action_rms_aim_from_cfg(cfg)
+    if aim == 1.0:
+        return block.finish(tape)
+    with calibrate_with_action_rms_aim(aim):
+        return block.finish(tape)
 
 
 def settings_from_cfg(cfg: dict) -> Settings:
